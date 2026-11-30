@@ -291,37 +291,90 @@ public sealed class GitHubUpdateService : IDisposable
 
             string appDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
             int currentPid = Environment.ProcessId;
-            string scriptPath = Path.Combine(Path.GetTempPath(), $"rbx_apply_update_{batchId}.cmd");
+            string scriptPath = Path.Combine(Path.GetTempPath(), $"rbx_apply_update_{batchId}.ps1");
+            string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RazerBarracudaXDriver");
+            Directory.CreateDirectory(logDir);
+            string logPath = Path.Combine(logDir, "updater.log");
 
-            string script = $"""
-                @echo off
-                chcp 65001 >nul
-                setlocal
-                set "PID={currentPid}"
-                set "SRC={stagingDir}"
-                set "DST={appDir}"
-                set /a tries=0
-                :waitloop
-                tasklist /FI "PID eq %PID%" 2>nul | find "%PID%" >nul
-                if not errorlevel 1 (
-                    set /a tries+=1
-                    if %tries% GEQ 20 goto apply
-                    timeout /t 1 /nobreak >nul
-                    goto waitloop
-                )
-                :apply
-                xcopy /Y /Q "%SRC%\*" "%DST%\" >nul
-                start "" /D "%DST%" "%DST%\RazerBarracudaXDriver.exe"
-                rmdir /S /Q "%SRC%" >nul 2>&1
-                del "%~f0" >nul 2>&1
+            static string PsEscape(string s) => s.Replace("'", "''");
+
+            string psScript = $$"""
+                $ErrorActionPreference = 'Stop'
+                $targetPid = {{currentPid}}
+                $src = '{{PsEscape(stagingDir)}}'
+                $dst = '{{PsEscape(appDir)}}'
+                $log = '{{PsEscape(logPath)}}'
+
+                function Write-Log([string]$msg) {
+                    try { Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + "] " + $msg) -Encoding UTF8 } catch {}
+                }
+
+                Write-Log "Guncelleme basladi. PID=$targetPid SRC=$src DST=$dst"
+
+                # 1. Mevcut uygulama tamamen kapanana kadar bekle (en fazla 10 sn)
+                for ($i = 0; $i -lt 40; $i++) {
+                    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
+                    Start-Sleep -Milliseconds 250
+                }
+                if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {
+                    Write-Log "Eski surec hala acik, sonlandiriliyor..."
+                    Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
+                    Start-Sleep -Milliseconds 500
+                }
+
+                # Dosya kilitlerinin serbest kalmasi icin kisa bekleme
+                Start-Sleep -Milliseconds 400
+
+                # 2. Tum indirilen dosyalari yeniden denemeli olarak hedef dizine kopyala (Unicode/OneDrive guvenli)
+                $files = Get-ChildItem -LiteralPath $src -File
+                foreach ($f in $files) {
+                    $destFile = Join-Path $dst $f.Name
+                    $copied = $false
+                    for ($attempt = 1; $attempt -le 20; $attempt++) {
+                        try {
+                            [System.IO.File]::Copy($f.FullName, $destFile, $true)
+                            $copied = $true
+                            break
+                        } catch {
+                            Write-Log "Kopyalama deneme $attempt basarisiz ($($f.Name)): $($_.Exception.Message)"
+                            Start-Sleep -Milliseconds 350
+                        }
+                    }
+                    if (-not $copied) {
+                        Write-Log "HATA: $($f.Name) kopyalanamadi!"
+                    } else {
+                        Write-Log "Kopyalandi: $($f.Name)"
+                    }
+                }
+
+                $exePath = Join-Path $dst 'RazerBarracudaXDriver.exe'
+                $dllPath = Join-Path $dst 'RazerBarracudaXDriver.dll'
+                if (Test-Path -LiteralPath $dllPath) {
+                    $ver = (Get-Item -LiteralPath $dllPath).VersionInfo.FileVersion
+                    Write-Log "Yeni DLL surumu: $ver"
+                }
+
+                # 3. Guncellenmis uygulamayi ayni dizinden otomatik baslat
+                Start-Sleep -Milliseconds 250
+                if (Test-Path -LiteralPath $exePath) {
+                    $launched = Start-Process -FilePath $exePath -WorkingDirectory $dst -PassThru
+                    Write-Log "Uygulama yeniden baslatildi. Yeni PID=$($launched.Id)"
+                } else {
+                    Write-Log "HATA: $exePath bulunamadi!"
+                }
+
+                # 4. Gecici dosyalari temizle
+                try { Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+                try { Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue } catch {}
                 """;
 
-            File.WriteAllText(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            // UTF-8 BOM ile yaz -> PowerShell 5.1/7 Turkce (Masaustu vb.) yollarini %100 dogru okur
+            File.WriteAllText(scriptPath, psScript, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
 
             Process.Start(new ProcessStartInfo
             {
-                FileName = "cmd.exe",
-                Arguments = $"/c \"{scriptPath}\"",
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden

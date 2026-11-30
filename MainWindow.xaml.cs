@@ -1272,7 +1272,9 @@ public partial class MainWindow : Window
 
         if (ready)
         {
-            ExitApplication();
+            _allowRealClose = true;
+            CleanupResources();
+            Environment.Exit(0);
         }
         else
         {
