@@ -53,6 +53,8 @@ public partial class App : System.Windows.Application
             try
             {
                 BarracudaProtocol.RunSelfTest();
+                if (!RazerBarracudaXDriver.Services.Platform.GitHubUpdateService.TryParseSemVer("v1.2.3", out var v) || v != new Version(1, 2, 3))
+                    throw new InvalidOperationException("SemVer ayrıştırma hatası.");
                 Console.WriteLine("SELFTEST_OK");
                 Environment.Exit(0);
             }

@@ -237,6 +237,17 @@ public sealed class AudioControlService : IDisposable
         bool next = false;
         lock (_lock)
         {
+            if (_inputVolume == null)
+            {
+                // Mikrofon henüz bağlanmadıysa yeniden bağlamayı dene
+                if (_enumerator != null)
+                {
+                    BindFlow(EDataFlow.eCapture, _preferredInputId,
+                        ref _inputVolume, ref _inputVolCallback,
+                        ref _inputId, ref _inputName, ref _isBarracudaInput);
+                }
+            }
+
             if (_inputVolume == null) return false;
             try
             {
@@ -244,6 +255,7 @@ public sealed class AudioControlService : IDisposable
                 next = !current;
                 Guid ctx = EventContextGuid;
                 _inputVolume.SetMute(next, ref ctx);
+                _inputVolume.GetMute(out next);
             }
             catch { }
         }

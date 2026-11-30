@@ -158,7 +158,9 @@ public sealed class TrayIconService : IDisposable
         _eqCustomItem.Checked = state.EqPreset == EqPresetId.Custom;
 
         _outputMuteItem.Text = audio.OutputMuted ? "Çıkış Sesini Aç" : $"Çıkış Sesini Sessize Al (%{audio.OutputVolumePercent})";
-        _micMuteItem.Text = audio.InputMuted ? "Mikrofonu Aç" : "Mikrofonu Sessize Al";
+        _micMuteItem.Text = audio.HardwareMicMuted
+            ? "Mikrofon Kapalı (Kulaklık Tuşu)"
+            : (audio.InputMuted ? "Mikrofonu Aç" : "Mikrofonu Sessize Al");
 
         EvaluateBatteryNotifications(state, settings);
     }

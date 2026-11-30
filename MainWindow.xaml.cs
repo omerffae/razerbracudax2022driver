@@ -52,7 +52,9 @@ public partial class MainWindow : Window
     private readonly AppDataStorageService _storage;
     private readonly HeadsetService _headsetService;
     private readonly AudioControlService _audioService;
+    private readonly PhysicalMicMonitor _physicalMicMonitor;
     private readonly GlobalHotkeyService _hotkeyService;
+    private readonly GitHubUpdateService _updateService;
     private readonly TrayIconService _trayService;
 
     private AppSettings _settings;
@@ -60,6 +62,8 @@ public partial class MainWindow : Window
     private List<BatteryHistoryEntry> _history;
     private HeadsetState _latestHeadsetState = new();
     private AudioDeviceSnapshot _latestAudioState = new();
+    private UpdateCheckResult? _availableUpdate;
+    private bool _isUpdating;
 
     private readonly Slider[] _eqSliders = new Slider[10];
     private readonly TextBlock[] _eqValueLabels = new TextBlock[10];
@@ -94,7 +98,9 @@ public partial class MainWindow : Window
         _headsetService = new HeadsetService { PollIntervalSeconds = _settings.PollIntervalSeconds };
         _audioService = new AudioControlService();
         _audioService.SetPreferredDevices(_settings.PreferredOutputDeviceId, _settings.PreferredInputDeviceId);
+        _physicalMicMonitor = new PhysicalMicMonitor();
         _hotkeyService = new GlobalHotkeyService();
+        _updateService = new GitHubUpdateService();
         _trayService = new TrayIconService();
 
         BuildEqSliders();
@@ -109,7 +115,11 @@ public partial class MainWindow : Window
         RefreshHistoryView();
         _suppressUiEvents = false;
 
+        _hotkeyService.Start(_settings.GlobalHotkeysEnabled, _settings.Hotkeys);
         _headsetService.Start();
+        _physicalMicMonitor.Start();
+        SyncPhysicalMicMonitorContext();
+        _ = CheckForUpdatesAsync(silent: true);
 
         SourceInitialized += (_, _) => EnsureWindowHooks();
         Loaded += (_, _) =>
@@ -155,8 +165,6 @@ public partial class MainWindow : Window
         HwndSource? source = HwndSource.FromHwnd(hwnd);
         source?.AddHook(WndProc);
 
-        _hotkeyService.Attach(hwnd, _settings.GlobalHotkeysEnabled, _settings.Hotkeys);
-
         // USB HID tak-çıkar bildirimlerini doğrudan Windows'tan al
         var dbi = new DEV_BROADCAST_DEVICEINTERFACE
         {
@@ -178,12 +186,6 @@ public partial class MainWindow : Window
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == GlobalHotkeyService.WM_HOTKEY && _hotkeyService.ProcessWindowMessage(msg, wParam))
-        {
-            handled = true;
-            return IntPtr.Zero;
-        }
-
         if (msg == WM_DEVICECHANGE)
         {
             int evt = wParam.ToInt32();
@@ -204,6 +206,7 @@ public partial class MainWindow : Window
             Dispatcher.BeginInvoke(() =>
             {
                 _latestHeadsetState = state;
+                SyncPhysicalMicMonitorContext();
                 ApplyHeadsetToUi(state);
                 _trayService.UpdateState(state, _latestAudioState, _settings);
             });
@@ -223,9 +226,30 @@ public partial class MainWindow : Window
         {
             Dispatcher.BeginInvoke(() =>
             {
+                snap.HardwareMicMuted = _physicalMicMonitor.IsHardwareMuted;
+                snap.LiveMicLevel = _physicalMicMonitor.LiveLevel;
                 _latestAudioState = snap;
+                SyncPhysicalMicMonitorContext();
                 ApplyAudioToUi(snap);
                 _trayService.UpdateState(_latestHeadsetState, snap, _settings);
+            });
+        };
+
+        _physicalMicMonitor.MicSignalUpdated += (hwMuted, level) =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                bool prevHw = _latestAudioState.HardwareMicMuted;
+                _latestAudioState.HardwareMicMuted = hwMuted;
+                _latestAudioState.LiveMicLevel = level;
+                UpdateMicLiveVisuals(_latestAudioState);
+                if (prevHw != hwMuted)
+                {
+                    _trayService.UpdateState(_latestHeadsetState, _latestAudioState, _settings);
+                    SetFooterStatus(hwMuted
+                        ? "Kulaklık arkasındaki fiziksel mute tuşundan mikrofon kapatıldı."
+                        : "Kulaklık arkasındaki fiziksel mute tuşundan mikrofon açıldı.");
+                }
             });
         };
 
@@ -234,12 +258,58 @@ public partial class MainWindow : Window
             Dispatcher.BeginInvoke(() => HandleHotkey(action));
         };
 
+        _hotkeyService.RecordingModifiersChanged += mods =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                _recordedSequentialModifiers = mods;
+                ApplyHotkeysUi();
+            });
+        };
+
+        _hotkeyService.RecordingCompleted += (mods, vk, display) =>
+        {
+            Dispatcher.BeginInvoke(() => CompleteHotkeyRecording(mods, vk, display));
+        };
+
+        _hotkeyService.RecordingCancelled += () =>
+        {
+            Dispatcher.BeginInvoke(CancelHotkeyRecording);
+        };
+
         _trayService.ShowWindowRequested += () => Dispatcher.BeginInvoke(RestoreFromTray);
         _trayService.RefreshRequested += () => _ = _headsetService.RefreshNowAsync(fullSettings: true);
         _trayService.ToggleOutputMuteRequested += () => Dispatcher.BeginInvoke(() => _audioService.ToggleOutputMute());
-        _trayService.ToggleMicMuteRequested += () => Dispatcher.BeginInvoke(() => _audioService.ToggleInputMute());
+        _trayService.ToggleMicMuteRequested += () => Dispatcher.BeginInvoke(() => ToggleMicMuteWithFeedback());
         _trayService.EqPresetSelected += preset => Dispatcher.BeginInvoke(() => _ = ApplyEqPresetWithFeedbackAsync(preset));
         _trayService.ExitRequested += () => Dispatcher.BeginInvoke(ExitApplication);
+    }
+
+    private void SyncPhysicalMicMonitorContext()
+    {
+        bool online = _latestHeadsetState.ConnectionStatus is ConnectionStatus.Connected or ConnectionStatus.Charging;
+        _physicalMicMonitor.UpdateContext(
+            enabled: _settings.MonitorPhysicalMicMute,
+            headsetOnline: online && _latestAudioState.InputAvailable,
+            softwareMuted: _latestAudioState.InputMuted,
+            inputVolumePercent: _latestAudioState.InputVolumePercent);
+    }
+
+    private void ToggleMicMuteWithFeedback()
+    {
+        bool micMuted = _audioService.ToggleInputMute();
+        if (micMuted)
+        {
+            SetFooterStatus("Mikrofon sessize alındı.");
+        }
+        else if (_physicalMicMonitor.IsHardwareMuted)
+        {
+            SetFooterStatus("Yazılım mikrofonu açıldı (Kulaklık arkasındaki fiziksel mute tuşu hâlâ kapalı).");
+        }
+        else
+        {
+            SetFooterStatus("Mikrofon açıldı.");
+        }
     }
 
     private void HandleHotkey(HotkeyAction action)
@@ -259,8 +329,7 @@ public partial class MainWindow : Window
                 SetFooterStatus(outMuted ? "Çıkış sesi kapatıldı (Sessiz)." : "Çıkış sesi açıldı.");
                 break;
             case HotkeyAction.MicMute:
-                bool micMuted = _audioService.ToggleInputMute();
-                SetFooterStatus(micMuted ? "Mikrofon sessize alındı." : "Mikrofon açıldı.");
+                ToggleMicMuteWithFeedback();
                 break;
         }
     }
@@ -329,9 +398,8 @@ public partial class MainWindow : Window
 
         _recordingAction = action;
         _recordedSequentialModifiers = 0;
-        _hotkeyService.SetSuspendedForRecording(true);
+        _hotkeyService.BeginRecording();
         ApplyHotkeysUi();
-        Focus();
         SetFooterStatus("Tuş kaydı aktif: Kombinasyonunuzu girin (ör. Ctrl + Alt + M). İptal için Esc.");
     }
 
@@ -364,60 +432,29 @@ public partial class MainWindow : Window
         if (!_recordingAction.HasValue) return;
         _recordingAction = null;
         _recordedSequentialModifiers = 0;
-        _hotkeyService.SetSuspendedForRecording(false);
+        _hotkeyService.CancelRecording();
         ApplyHotkeysUi();
         SetFooterStatus("Tuş atama iptal edildi.");
     }
 
     private void MainWindow_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
+        if (_recordingAction.HasValue)
+            e.Handled = true;
+    }
+
+    private void CompleteHotkeyRecording(uint combinedMods, uint vk, string display)
+    {
         if (!_recordingAction.HasValue) return;
-        e.Handled = true;
-
-        Key realKey = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (realKey == Key.Escape)
-        {
-            CancelHotkeyRecording();
-            return;
-        }
-
-        // Ctrl / Alt / Shift / Win hem basılı tutularak hem art arda basılarak kaydedilebilir
-        if (GlobalHotkeyService.IsModifierKey(realKey))
-        {
-            uint liveMods = GlobalHotkeyService.ToWin32Modifiers(Keyboard.Modifiers);
-            uint tappedMod = realKey switch
-            {
-                Key.LeftCtrl or Key.RightCtrl => GlobalHotkeyService.MOD_CONTROL,
-                Key.LeftAlt or Key.RightAlt => GlobalHotkeyService.MOD_ALT,
-                Key.LeftShift or Key.RightShift => GlobalHotkeyService.MOD_SHIFT,
-                Key.LWin or Key.RWin => GlobalHotkeyService.MOD_WIN,
-                _ => 0
-            };
-
-            _recordedSequentialModifiers |= liveMods | tappedMod;
-            ApplyHotkeysUi();
-            return;
-        }
-
-        // Ana tuş basıldı -> kombinasyonu tamamla
-        uint combinedMods = _recordedSequentialModifiers | GlobalHotkeyService.ToWin32Modifiers(Keyboard.Modifiers);
-        int vk = KeyInterop.VirtualKeyFromKey(realKey);
-        if (vk <= 0)
-        {
-            SetFooterStatus("Bu tuş desteklenmiyor, lütfen farklı bir tuş seçin.");
-            return;
-        }
 
         HotkeyAction targetAction = _recordingAction.Value;
-        string display = GlobalHotkeyService.FormatBinding(combinedMods, realKey);
         var newBinding = new HotkeyBinding
         {
             Modifiers = combinedMods,
-            VirtualKey = (uint)vk,
+            VirtualKey = vk,
             DisplayText = display
         };
 
-        // Aynı kombinasyon başka bir eyleme atanmışsa çakışmayı temizle
         foreach (HotkeyAction other in Enum.GetValues<HotkeyAction>())
         {
             if (other == targetAction) continue;
@@ -437,24 +474,15 @@ public partial class MainWindow : Window
 
         _recordingAction = null;
         _recordedSequentialModifiers = 0;
-        _hotkeyService.SetSuspendedForRecording(false);
         SaveAndRegisterHotkeys($"Yeni kısayol atandı: {display}");
     }
 
     private void SaveAndRegisterHotkeys(string successMsg)
     {
         _storage.SaveSettings(_settings);
-        var failed = _hotkeyService.UpdateBindings(_settings.GlobalHotkeysEnabled, _settings.Hotkeys);
+        _hotkeyService.UpdateBindings(_settings.GlobalHotkeysEnabled, _settings.Hotkeys);
         ApplyHotkeysUi();
-
-        if (failed.Count > 0 && _settings.GlobalHotkeysEnabled)
-        {
-            SetFooterStatus($"Kaydedildi, ancak şu kısayol başka bir uygulama tarafından kullanılıyor: {string.Join(", ", failed)}");
-        }
-        else
-        {
-            SetFooterStatus(successMsg);
-        }
+        SetFooterStatus(successMsg);
     }
 
     private void ApplyHotkeysUi()
@@ -562,7 +590,9 @@ public partial class MainWindow : Window
             StartWithWindowsCheck.IsChecked = _settings.StartWithWindows;
             MinimizeToTrayCheck.IsChecked = _settings.MinimizeToTrayOnClose;
             GlobalHotkeysCheck.IsChecked = _settings.GlobalHotkeysEnabled;
+            MonitorPhysicalMicCheck.IsChecked = _settings.MonitorPhysicalMicMute;
             AutoCsvCheck.IsChecked = _settings.AutoAppendCsvLog;
+            DiagUpdateStatusText.Text = $"Uygulama Sürümü: v{_updateService.CurrentVersionString} (GitHub kontrol ediliyor...)";
 
             int[] thresholds = [10, 15, 20, 25, 30];
             LowBatThresholdCombo.ItemsSource = thresholds.Select(t => $"%{t}").ToList();
@@ -764,17 +794,54 @@ public partial class MainWindow : Window
             InputVolumeSlider.Value = snap.InputVolumePercent;
             InputVolumePercentText.Text = $"%{snap.InputVolumePercent}";
             MicMuteButton.IsEnabled = snap.InputAvailable;
-            MicMuteButton.Content = snap.InputMuted ? "🔇 Mikrofon Kapalı" : "🎙 Mikrofon Açık";
-            MicMuteButton.Background = snap.InputMuted
-                ? FindBrush("DangerBrush")
-                : FindBrush("RazerGreenBrush");
-            MicMuteButton.Foreground = snap.InputMuted
-                ? Brushes.White
-                : FindBrush("PrimaryBtnTextBrush");
+            UpdateMicLiveVisuals(snap);
         }
         finally
         {
             _suppressUiEvents = false;
+        }
+    }
+
+    private void UpdateMicLiveVisuals(AudioDeviceSnapshot snap)
+    {
+        bool effectiveMuted = snap.EffectiveMicMuted;
+        if (snap.InputMuted && snap.HardwareMicMuted)
+            MicMuteButton.Content = "🔇 Mikrofon Kapalı";
+        else if (snap.HardwareMicMuted)
+            MicMuteButton.Content = "🔇 Kulaklıktan Kapalı";
+        else if (snap.InputMuted)
+            MicMuteButton.Content = "🔇 Mikrofon Kapalı";
+        else
+            MicMuteButton.Content = "🎙 Mikrofon Açık";
+
+        MicMuteButton.Background = effectiveMuted
+            ? FindBrush("DangerBrush")
+            : FindBrush("RazerGreenBrush");
+        MicMuteButton.Foreground = effectiveMuted
+            ? Brushes.White
+            : FindBrush("PrimaryBtnTextBrush");
+
+        if (snap.HardwareMicMuted)
+        {
+            MicHardwareStatusText.Text = "Kulaklık tuşu: KAPALI";
+            MicHardwareStatusText.Foreground = FindBrush("DangerBrush");
+            MicLiveLevelBar.Width = 0;
+        }
+        else if (snap.InputMuted)
+        {
+            MicHardwareStatusText.Text = "Yazılım: SESSİZ";
+            MicHardwareStatusText.Foreground = FindBrush("DangerBrush");
+            MicLiveLevelBar.Width = 0;
+        }
+        else
+        {
+            MicHardwareStatusText.Text = _settings.MonitorPhysicalMicMute ? "Kulaklık & Mikrofon: AÇIK" : "Canlı Sinyal:";
+            MicHardwareStatusText.Foreground = FindBrush("RazerGreenBrush");
+            MicLiveLevelBar.Background = FindBrush("RazerGreenBrush");
+            double barContainerW = 260.0;
+            if (MicLiveLevelBar.Parent is FrameworkElement parentEl && parentEl.ActualWidth > 20)
+                barContainerW = parentEl.ActualWidth;
+            MicLiveLevelBar.Width = Math.Clamp(snap.LiveMicLevel, 0.0, 1.0) * barContainerW;
         }
     }
 
@@ -1112,6 +1179,8 @@ public partial class MainWindow : Window
             _hidNotifyHandle = IntPtr.Zero;
         }
         _hotkeyService.Dispose();
+        _physicalMicMonitor.Dispose();
+        _updateService.Dispose();
         _trayService.Dispose();
         _audioService.Dispose();
         _headsetService.Dispose();
@@ -1137,10 +1206,81 @@ public partial class MainWindow : Window
 
     private async void RefreshButton_Click(object sender, RoutedEventArgs e)
     {
-        SetFooterStatus("Kulaklık ve ses cihazları yenileniyor...");
+        SetFooterStatus("Kulaklık, ses cihazları ve GitHub güncellemeleri kontrol ediliyor...");
         _audioService.RebindEndpoints();
         PopulateAudioDeviceCombos();
         await _headsetService.RefreshNowAsync(fullSettings: true);
+        _ = CheckForUpdatesAsync(silent: true);
+    }
+
+    private async void CheckUpdateManual_Click(object sender, RoutedEventArgs e)
+    {
+        SetFooterStatus("GitHub (omerffae/razerbracudax2022driver) üzerinde yeni sürüm aranıyor...");
+        await CheckForUpdatesAsync(silent: false);
+    }
+
+    private async System.Threading.Tasks.Task CheckForUpdatesAsync(bool silent)
+    {
+        UpdateCheckResult result = await _updateService.CheckForUpdatesAsync();
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (result.IsUpdateAvailable)
+            {
+                _availableUpdate = result;
+                UpdateHeaderBtn.Visibility = Visibility.Visible;
+                UpdateHeaderBtn.Content = $"⬆ Yeni Sürüme Güncelle (v{result.LatestVersion})";
+                UpdateHeaderBtn.ToolTip = $"{result.SourceDescription}\n{result.Summary}";
+                DiagUpdateStatusText.Text = $"Yeni sürüm mevcut: v{result.LatestVersion} (Mevcut: v{result.CurrentVersion})";
+                DiagUpdateStatusText.Foreground = FindBrush("AmberAccentBrush");
+                if (!silent)
+                    SetFooterStatus($"Yeni sürüm bulundu: v{result.LatestVersion}! Sağ üstteki 'Yeni Sürüme Güncelle' butonuna tıklayın.");
+            }
+            else if (!string.IsNullOrEmpty(result.ErrorMessage))
+            {
+                DiagUpdateStatusText.Text = $"Uygulama Sürümü: v{result.CurrentVersion} (Çevrimdışı / kontrol edilemedi)";
+                DiagUpdateStatusText.Foreground = FindBrush("TextMutedBrush");
+                if (!silent)
+                    SetFooterStatus(result.ErrorMessage);
+            }
+            else
+            {
+                _availableUpdate = null;
+                UpdateHeaderBtn.Visibility = Visibility.Collapsed;
+                DiagUpdateStatusText.Text = $"Uygulama Sürümü: v{result.CurrentVersion} • Güncel (GitHub)";
+                DiagUpdateStatusText.Foreground = FindBrush("RazerGreenBrush");
+                if (!silent)
+                    SetFooterStatus(result.Summary);
+            }
+        });
+    }
+
+    private async void UpdateHeaderBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdating || _availableUpdate == null) return;
+        _isUpdating = true;
+        UpdateHeaderBtn.IsEnabled = false;
+        UpdateHeaderBtn.Content = "⏳ İndiriliyor...";
+
+        var progress = new Progress<(int Percent, string Status)>(p =>
+        {
+            UpdateHeaderBtn.Content = $"⏳ Güncelleniyor %{p.Percent}";
+            SetFooterStatus(p.Status);
+        });
+
+        var (ready, msg) = await _updateService.DownloadAndStageUpdateAsync(_availableUpdate, progress);
+        SetFooterStatus(msg);
+
+        if (ready)
+        {
+            ExitApplication();
+        }
+        else
+        {
+            _isUpdating = false;
+            UpdateHeaderBtn.IsEnabled = true;
+            UpdateHeaderBtn.Content = $"⬆ Yeni Sürüme Güncelle (v{_availableUpdate.LatestVersion})";
+            System.Windows.MessageBox.Show(msg, "Güncelleme Hatası", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private void OutputVolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -1162,7 +1302,7 @@ public partial class MainWindow : Window
     private void VolDownButton_Click(object sender, RoutedEventArgs e) => _audioService.StepOutputVolume(-5);
     private void VolUpButton_Click(object sender, RoutedEventArgs e) => _audioService.StepOutputVolume(5);
     private void OutputMuteButton_Click(object sender, RoutedEventArgs e) => _audioService.ToggleOutputMute();
-    private void MicMuteButton_Click(object sender, RoutedEventArgs e) => _audioService.ToggleInputMute();
+    private void MicMuteButton_Click(object sender, RoutedEventArgs e) => ToggleMicMuteWithFeedback();
 
     private async void EqPresetPill_Click(object sender, RoutedEventArgs e)
     {
@@ -1376,8 +1516,10 @@ public partial class MainWindow : Window
         _settings.FullChargeNotificationEnabled = FullChargeAlertCheck.IsChecked == true;
         _settings.MinimizeToTrayOnClose = MinimizeToTrayCheck.IsChecked == true;
         _settings.GlobalHotkeysEnabled = GlobalHotkeysCheck.IsChecked == true;
+        _settings.MonitorPhysicalMicMute = MonitorPhysicalMicCheck.IsChecked == true;
         _settings.AutoAppendCsvLog = AutoCsvCheck.IsChecked == true;
 
+        SyncPhysicalMicMonitorContext();
         SaveAndRegisterHotkeys("Ayarlar kaydedildi.");
     }
 

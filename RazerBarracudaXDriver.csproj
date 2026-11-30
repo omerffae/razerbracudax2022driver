@@ -11,7 +11,7 @@
     <AssemblyName>RazerBarracudaXDriver</AssemblyName>
     <RootNamespace>RazerBarracudaXDriver</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>Razer Barracuda X (2022) Driver</Product>
     <Description>Razer Barracuda X (2022) 2.4 GHz Kablosuz Kulaklık Sürücü ve Kontrol Uygulaması</Description>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>

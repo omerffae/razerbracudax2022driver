@@ -68,7 +68,11 @@
 
                         <Button x:Name="RefreshHeaderBtn" Content="↻ Yenile" Style="{StaticResource SecondaryButtonStyle}"
                                 Padding="10,5" FontSize="11.5" Margin="0,0,8,0" Click="RefreshButton_Click"
-                                ToolTip="Kulaklık ve ses cihazlarını yeniden sorgula"/>
+                                ToolTip="Kulaklık, ses cihazları ve GitHub güncellemelerini kontrol et"/>
+
+                        <Button x:Name="UpdateHeaderBtn" Content="⬆ Yeni Sürüme Güncelle" Style="{StaticResource PrimaryButtonStyle}"
+                                Padding="11,5" FontSize="11.5" Margin="0,0,8,0" Visibility="Collapsed" Click="UpdateHeaderBtn_Click"
+                                ToolTip="GitHub'dan son sürümü indirip mevcut dizine uygula"/>
 
                         <Button Content="—" Style="{StaticResource TitleBarButtonStyle}" Click="MinimizeButton_Click" ToolTip="Simge durumuna küçült"/>
                         <Button x:Name="CloseTitleBtn" Content="✕" Style="{StaticResource TitleBarButtonStyle}" Click="CloseButton_Click" ToolTip="Sistem tepsisine küçült / Kapat"/>
@@ -249,6 +253,20 @@
                                                             Style="{StaticResource RazerSliderStyle}" ValueChanged="InputVolumeSlider_ValueChanged"/>
                                                     <TextBlock x:Name="InputVolumePercentText" Grid.Column="1" Text="100%" FontSize="12.5" FontWeight="Bold"
                                                                Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                                </Grid>
+
+                                                <!-- Canlı Mikrofon Sinyal Çubuğu & Fiziksel Mute Durumu -->
+                                                <Grid Margin="0,6,0,0">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="MicHardwareStatusText" Grid.Column="0" Text="Canlı Sinyal:" FontSize="10.5"
+                                                               Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                    <Border Grid.Column="1" Height="5" CornerRadius="2.5" Background="{DynamicResource BgTrackBrush}" VerticalAlignment="Center">
+                                                        <Border x:Name="MicLiveLevelBar" Height="5" CornerRadius="2.5" HorizontalAlignment="Left" Width="0"
+                                                                Background="{DynamicResource RazerGreenBrush}"/>
+                                                    </Border>
                                                 </Grid>
 
                                                 <Grid Margin="0,8,0,0">
@@ -718,6 +736,14 @@
                                             <CheckBox x:Name="MinimizeToTrayCheck" Style="{StaticResource SwitchCheckBoxStyle}" HorizontalAlignment="Right" Click="SettingsChanged_Click"/>
                                         </Grid>
 
+                                        <Grid Margin="0,0,0,12">
+                                            <StackPanel>
+                                                <TextBlock Text="Fiziksel Kulaklık Mute Tuşunu İzle" FontSize="13" FontWeight="SemiBold"/>
+                                                <TextBlock Text="Kulaklık arkasındaki mute tuşuna basıldığında uygulama durumunu senkronize et" FontSize="11" Foreground="{DynamicResource TextMutedBrush}"/>
+                                            </StackPanel>
+                                            <CheckBox x:Name="MonitorPhysicalMicCheck" Style="{StaticResource SwitchCheckBoxStyle}" HorizontalAlignment="Right" Click="SettingsChanged_Click"/>
+                                        </Grid>
+
                                         <Grid>
                                             <StackPanel>
                                                 <TextBlock Text="CSV Pil Günlüğünü Otomatik Yaz" FontSize="13" FontWeight="SemiBold"/>
@@ -765,13 +791,15 @@
                                             <StackPanel>
                                                 <TextBlock x:Name="DiagDongleText" Text="Alıcı: Aranıyor..." FontSize="12" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
                                                 <TextBlock x:Name="DiagFirmwareText" Text="Firmware: --" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
+                                                <TextBlock x:Name="DiagUpdateStatusText" Text="Uygulama Sürümü: v1.1.0 (GitHub kontrol ediliyor...)" FontSize="11.5" Foreground="{DynamicResource RazerGreenBrush}" Margin="0,0,0,4"/>
                                                 <TextBlock x:Name="DiagDataPathText" Text="Veri Klasörü: --" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap"/>
                                             </StackPanel>
                                         </Border>
 
                                         <StackPanel Orientation="Horizontal">
                                             <Button Content="🔌 Bağlantıyı Test Et" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,0" Click="RefreshButton_Click"/>
-                                            <Button Content="📁 Veri Klasörünü Aç" Style="{StaticResource SecondaryButtonStyle}" Click="OpenDataFolder_Click"/>
+                                            <Button Content="🔄 Güncelleme Kontrolü" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="CheckUpdateManual_Click"/>
+                                            <Button Content="📁 Veri Klasörü" Style="{StaticResource SecondaryButtonStyle}" Click="OpenDataFolder_Click"/>
                                         </StackPanel>
                                     </StackPanel>
                                 </Border>

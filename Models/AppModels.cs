@@ -120,6 +120,7 @@ public sealed class AppSettings
     public int LowBatteryThreshold { get; set; } = 20;
     public bool FullChargeNotificationEnabled { get; set; } = true;
     public bool GlobalHotkeysEnabled { get; set; } = true;
+    public bool MonitorPhysicalMicMute { get; set; } = true;
     public HotkeyBindingsConfig Hotkeys { get; set; } = HotkeyBindingsConfig.CreateDefault();
     public int PollIntervalSeconds { get; set; } = 30;
     public bool AutoAppendCsvLog { get; set; } = true;
@@ -141,7 +142,12 @@ public sealed class AudioDeviceSnapshot
     public string InputDeviceId { get; set; } = string.Empty;
     public int InputVolumePercent { get; set; }
     public bool InputMuted { get; set; }
+    public bool HardwareMicMuted { get; set; }
+    public double LiveMicLevel { get; set; }
     public bool IsBarracudaInput { get; set; }
+
+    [JsonIgnore]
+    public bool EffectiveMicMuted => InputMuted || HardwareMicMuted;
 }
 
 public sealed class AudioEndpointItem

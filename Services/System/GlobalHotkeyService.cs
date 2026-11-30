@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Input;
 using RazerBarracudaXDriver.Models;
@@ -15,66 +16,269 @@ public enum HotkeyAction
 }
 
 /// <summary>
-/// Kullanıcı tarafından özelleştirilebilen global Windows kısayol tuşları yöneticisi.
-/// Oyun veya diğer uygulamalar odaktayken dahi ses artırma/azaltma ve sessize alma komutlarını yakalar.
+/// Win32 WH_KEYBOARD_LL (düşük seviyeli global klavye kancası) tabanlı kısayol yöneticisi.
+/// RegisterHotKey çakışmalarına (error 1409) ve Türkçe Q AltGr çakışmalarına takılmaz;
+/// oyunlarda, arka planda ve sistem tepsisinde güvenilir çalışır.
+/// Hem eşzamanlı (Ctrl+Alt+M basılı) hem art arda (Ctrl → Alt → M) kombinasyonları destekler.
 /// </summary>
 public sealed class GlobalHotkeyService : IDisposable
 {
-    public const int WM_HOTKEY = 0x0312;
-
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
     public const uint MOD_SHIFT = 0x0004;
     public const uint MOD_WIN = 0x0008;
-    private const uint MOD_NOREPEAT = 0x4000;
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    private const int WH_KEYBOARD_LL = 13;
+    private const int WM_KEYDOWN = 0x0100;
+    private const int WM_KEYUP = 0x0101;
+    private const int WM_SYSKEYDOWN = 0x0104;
+    private const int WM_SYSKEYUP = 0x0105;
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    private const int VK_SHIFT = 0x10;
+    private const int VK_CONTROL = 0x11;
+    private const int VK_MENU = 0x12;
+    private const int VK_LSHIFT = 0xA0;
+    private const int VK_RSHIFT = 0xA1;
+    private const int VK_LCONTROL = 0xA2;
+    private const int VK_RCONTROL = 0xA3;
+    private const int VK_LMENU = 0xA4;
+    private const int VK_RMENU = 0xA5;
+    private const int VK_LWIN = 0x5B;
+    private const int VK_RWIN = 0x5C;
+    private const int VK_ESCAPE = 0x1B;
 
-    private IntPtr _hwnd;
+    private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KBDLLHOOKSTRUCT
+    {
+        public uint vkCode;
+        public uint scanCode;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr GetModuleHandle(string? lpModuleName);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    private readonly LowLevelKeyboardProc _hookProc;
+    private IntPtr _hookHandle = IntPtr.Zero;
+
     private bool _enabled;
-    private bool _suspendedForRecording;
+    private bool _isRecording;
+    private uint _recordingMods;
     private HotkeyBindingsConfig _config = HotkeyBindingsConfig.CreateDefault();
-    private readonly HashSet<int> _registeredIds = [];
+
+    // Basılı tutulan mute tuşlarının tekrar tetiklenmesini engellemek için
+    private readonly HashSet<uint> _heldTriggerKeys = [];
+
+    // Art arda basılan modifier'lar (ör. Ctrl bırak → Alt bırak → M) için kısa pencere (1.5 sn)
+    private uint _recentSequentialMods;
+    private long _lastModifierTapMs;
+
+    private bool _disposed;
 
     public event Action<HotkeyAction>? HotkeyPressed;
+    public event Action<uint>? RecordingModifiersChanged;
+    public event Action<uint, uint, string>? RecordingCompleted;
+    public event Action? RecordingCancelled;
 
-    public void Attach(IntPtr hwnd, bool enabled, HotkeyBindingsConfig config)
+    public bool IsHookActive => _hookHandle != IntPtr.Zero;
+
+    public GlobalHotkeyService()
     {
-        _hwnd = hwnd;
+        _hookProc = HookCallback;
+    }
+
+    public void Start(bool enabled, HotkeyBindingsConfig config)
+    {
         _enabled = enabled;
         _config = config ?? HotkeyBindingsConfig.CreateDefault();
-        ApplyRegistrations();
+        EnsureHookInstalled();
     }
 
-    public List<HotkeyAction> UpdateBindings(bool enabled, HotkeyBindingsConfig config)
+    public void UpdateBindings(bool enabled, HotkeyBindingsConfig config)
     {
         _enabled = enabled;
         _config = config ?? HotkeyBindingsConfig.CreateDefault();
-        return ApplyRegistrations();
+        _heldTriggerKeys.Clear();
+        _recentSequentialMods = 0;
+        EnsureHookInstalled();
     }
 
-    public void SetSuspendedForRecording(bool suspended)
+    public void BeginRecording()
     {
-        if (_suspendedForRecording == suspended) return;
-        _suspendedForRecording = suspended;
-        ApplyRegistrations();
+        EnsureHookInstalled();
+        _isRecording = true;
+        _recordingMods = 0;
+        _heldTriggerKeys.Clear();
     }
 
-    public bool ProcessWindowMessage(int msg, IntPtr wParam)
+    public void CancelRecording()
     {
-        if (msg != WM_HOTKEY || _suspendedForRecording) return false;
-        int id = wParam.ToInt32();
-        if (Enum.IsDefined(typeof(HotkeyAction), id))
+        _isRecording = false;
+        _recordingMods = 0;
+    }
+
+    private void EnsureHookInstalled()
+    {
+        if (_disposed || _hookHandle != IntPtr.Zero) return;
+        IntPtr hMod = GetModuleHandle(null);
+        _hookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, _hookProc, hMod, 0);
+        if (_hookHandle == IntPtr.Zero)
+            _hookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, _hookProc, IntPtr.Zero, 0);
+    }
+
+    private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0)
         {
-            HotkeyPressed?.Invoke((HotkeyAction)id);
-            return true;
+            int msg = wParam.ToInt32();
+            bool isKeyDown = msg is WM_KEYDOWN or WM_SYSKEYDOWN;
+            bool isKeyUp = msg is WM_KEYUP or WM_SYSKEYUP;
+
+            if (isKeyDown || isKeyUp)
+            {
+                var kb = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
+                uint vk = kb.vkCode;
+
+                if (isKeyUp)
+                {
+                    _heldTriggerKeys.Remove(vk);
+                    return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+                }
+
+                // Kayıt Modu (Tuş Atama)
+                if (_isRecording)
+                {
+                    if (vk == VK_ESCAPE)
+                    {
+                        _isRecording = false;
+                        _recordingMods = 0;
+                        RecordingCancelled?.Invoke();
+                        return (IntPtr)1;
+                    }
+
+                    uint modBit = VkToModifierBit(vk);
+                    if (modBit != 0)
+                    {
+                        uint live = ReadLiveModifiers() | modBit;
+                        _recordingMods |= live;
+                        RecordingModifiersChanged?.Invoke(_recordingMods);
+                        return (IntPtr)1;
+                    }
+
+                    // Ana tuş basıldı -> kaydı tamamla
+                    uint finalMods = _recordingMods | ReadLiveModifiers();
+                    string display = FormatBindingFromVk(finalMods, vk);
+                    _isRecording = false;
+                    _recordingMods = 0;
+                    _heldTriggerKeys.Add(vk);
+                    RecordingCompleted?.Invoke(finalMods, vk, display);
+                    return (IntPtr)1;
+                }
+
+                // Normal Global Kısayol Dinleme Modu
+                if (_enabled)
+                {
+                    long now = Environment.TickCount64;
+                    uint modBit = VkToModifierBit(vk);
+                    if (modBit != 0)
+                    {
+                        if (now - _lastModifierTapMs > 1500)
+                            _recentSequentialMods = 0;
+                        _recentSequentialMods |= ReadLiveModifiers() | modBit;
+                        _lastModifierTapMs = now;
+                        return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+                    }
+
+                    uint liveMods = ReadLiveModifiers();
+                    uint seqMods = (now - _lastModifierTapMs <= 1500) ? _recentSequentialMods : 0;
+
+                    HotkeyAction? matched = FindMatchingAction(vk, liveMods, seqMods);
+                    if (matched.HasValue)
+                    {
+                        bool isToggleAction = matched.Value is HotkeyAction.MicMute or HotkeyAction.OutputMute;
+                        bool alreadyHeld = !_heldTriggerKeys.Add(vk);
+                        if (isToggleAction && alreadyHeld)
+                            return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+
+                        _recentSequentialMods = 0;
+                        HotkeyPressed?.Invoke(matched.Value);
+                    }
+                    else
+                    {
+                        // Eşleşmeyen normal tuş basıldıysa ardışık modifier tamponunu temizle
+                        _recentSequentialMods = 0;
+                    }
+                }
+            }
         }
-        return false;
+
+        return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
     }
+
+    private HotkeyAction? FindMatchingAction(uint vk, uint liveMods, uint seqMods)
+    {
+        HotkeyAction[] actions = [HotkeyAction.MicMute, HotkeyAction.OutputMute, HotkeyAction.VolumeUp, HotkeyAction.VolumeDown];
+
+        // 1. Önce birebir basılı modifier eşleşmesine bak (Ctrl+Alt+M basılı tutularak)
+        foreach (var action in actions)
+        {
+            HotkeyBinding b = GetBinding(_config, action);
+            if (b.IsAssigned && b.VirtualKey == vk && b.Modifiers == liveMods)
+                return action;
+        }
+
+        // 2. Art arda basılan modifier eşleşmesine bak (Ctrl bırak → Alt bırak → M)
+        if (seqMods != 0)
+        {
+            uint combined = liveMods | seqMods;
+            foreach (var action in actions)
+            {
+                HotkeyBinding b = GetBinding(_config, action);
+                if (b.IsAssigned && b.VirtualKey == vk && b.Modifiers != 0 && b.Modifiers == combined)
+                    return action;
+            }
+        }
+
+        return null;
+    }
+
+    private static uint ReadLiveModifiers()
+    {
+        uint mods = 0;
+        if (IsDown(VK_CONTROL) || IsDown(VK_LCONTROL) || IsDown(VK_RCONTROL)) mods |= MOD_CONTROL;
+        if (IsDown(VK_MENU) || IsDown(VK_LMENU) || IsDown(VK_RMENU)) mods |= MOD_ALT;
+        if (IsDown(VK_SHIFT) || IsDown(VK_LSHIFT) || IsDown(VK_RSHIFT)) mods |= MOD_SHIFT;
+        if (IsDown(VK_LWIN) || IsDown(VK_RWIN)) mods |= MOD_WIN;
+        return mods;
+    }
+
+    private static bool IsDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    private static uint VkToModifierBit(uint vk) => (int)vk switch
+    {
+        VK_CONTROL or VK_LCONTROL or VK_RCONTROL => MOD_CONTROL,
+        VK_MENU or VK_LMENU or VK_RMENU => MOD_ALT,
+        VK_SHIFT or VK_LSHIFT or VK_RSHIFT => MOD_SHIFT,
+        VK_LWIN or VK_RWIN => MOD_WIN,
+        _ => 0
+    };
 
     public static HotkeyBinding GetBinding(HotkeyBindingsConfig cfg, HotkeyAction action) => action switch
     {
@@ -96,16 +300,6 @@ public sealed class GlobalHotkeyService : IDisposable
         }
     }
 
-    public static uint ToWin32Modifiers(ModifierKeys mods)
-    {
-        uint flags = 0;
-        if (mods.HasFlag(ModifierKeys.Control)) flags |= MOD_CONTROL;
-        if (mods.HasFlag(ModifierKeys.Alt)) flags |= MOD_ALT;
-        if (mods.HasFlag(ModifierKeys.Shift)) flags |= MOD_SHIFT;
-        if (mods.HasFlag(ModifierKeys.Windows)) flags |= MOD_WIN;
-        return flags;
-    }
-
     public static string FormatModifiersPrefix(uint mods)
     {
         var parts = new List<string>(4);
@@ -116,21 +310,15 @@ public sealed class GlobalHotkeyService : IDisposable
         return string.Join(" + ", parts);
     }
 
-    public static string FormatBinding(uint mods, Key key)
+    public static string FormatBindingFromVk(uint mods, uint vk)
     {
+        Key key = KeyInterop.KeyFromVirtualKey((int)vk);
+        string keyName = FormatKeyName(key, vk);
         string prefix = FormatModifiersPrefix(mods);
-        string keyName = FormatKeyName(key);
         return string.IsNullOrEmpty(prefix) ? keyName : $"{prefix} + {keyName}";
     }
 
-    public static bool IsModifierKey(Key key) => key is
-        Key.LeftCtrl or Key.RightCtrl or
-        Key.LeftAlt or Key.RightAlt or
-        Key.LeftShift or Key.RightShift or
-        Key.LWin or Key.RWin or
-        Key.System;
-
-    private static string FormatKeyName(Key key) => key switch
+    private static string FormatKeyName(Key key, uint vk) => key switch
     {
         Key.Up => "Yukarı",
         Key.Down => "Aşağı",
@@ -149,43 +337,18 @@ public sealed class GlobalHotkeyService : IDisposable
         Key.PageDown => "PageDown",
         >= Key.D0 and <= Key.D9 => ((int)(key - Key.D0)).ToString(),
         >= Key.NumPad0 and <= Key.NumPad9 => $"Num {(int)(key - Key.NumPad0)}",
+        Key.None => $"VK_{vk:X2}",
         _ => key.ToString()
     };
 
-    private List<HotkeyAction> ApplyRegistrations()
+    public void Dispose()
     {
-        var failed = new List<HotkeyAction>();
-        UnregisterAll();
-        if (_hwnd == IntPtr.Zero || !_enabled || _suspendedForRecording)
-            return failed;
-
-        HotkeyAction[] actions = [HotkeyAction.MicMute, HotkeyAction.OutputMute, HotkeyAction.VolumeUp, HotkeyAction.VolumeDown];
-        foreach (var action in actions)
+        if (_disposed) return;
+        _disposed = true;
+        if (_hookHandle != IntPtr.Zero)
         {
-            HotkeyBinding b = GetBinding(_config, action);
-            if (!b.IsAssigned) continue;
-
-            // Volume Up / Down basılı tutulduğunda tekrar edebilsin, Mute tuşları MOD_NOREPEAT kullansın
-            uint flags = b.Modifiers;
-            if (action is HotkeyAction.MicMute or HotkeyAction.OutputMute)
-                flags |= MOD_NOREPEAT;
-
-            if (RegisterHotKey(_hwnd, (int)action, flags, b.VirtualKey))
-                _registeredIds.Add((int)action);
-            else
-                failed.Add(action);
+            UnhookWindowsHookEx(_hookHandle);
+            _hookHandle = IntPtr.Zero;
         }
-
-        return failed;
     }
-
-    private void UnregisterAll()
-    {
-        if (_hwnd == IntPtr.Zero) return;
-        foreach (int id in _registeredIds)
-            UnregisterHotKey(_hwnd, id);
-        _registeredIds.Clear();
-    }
-
-    public void Dispose() => UnregisterAll();
 }
