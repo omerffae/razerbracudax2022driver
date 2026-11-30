@@ -75,6 +75,19 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // GitHub güncelleme kontrol testi (CLI)
+        if (args.Any(a => string.Equals(a, "--check-update", StringComparison.OrdinalIgnoreCase)))
+        {
+            AttachConsole(-1);
+            using var upd = new RazerBarracudaXDriver.Services.Platform.GitHubUpdateService();
+            var res = upd.CheckForUpdatesAsync().GetAwaiter().GetResult();
+            string msg = $"CURRENT={res.CurrentVersion} LATEST={res.LatestVersion} AVAILABLE={res.IsUpdateAvailable} SRC={res.SourceDescription} FILES={res.FilesToDownload.Count} ERR={res.ErrorMessage}";
+            Console.WriteLine(msg);
+            try { File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "update_check.txt"), msg); } catch { }
+            Environment.Exit(0);
+            return;
+        }
+
         bool startMinimized = args.Any(a => string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
 
         // Tek örnek (Single-Instance) kontrolü

@@ -2,10 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Reflection;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -31,8 +31,9 @@ public sealed class UpdateCheckResult
 }
 
 /// <summary>
-/// https://github.com/omerffae/razerbracudax2022driver deposundan hem GitHub Releases hem de
-/// main/master branch push'larını kontrol eder ve tek tıkla mevcut uygulama dizinine indirip günceller.
+/// https://github.com/omerffae/razerbracudax2022driver deposunu GitHub REST API rate-limit'ine (60/saat)
+/// takılmadan kontrol eder: hem GitHub Releases yönlendirmesini hem de raw.githubusercontent.com
+/// üzerinden main/master branch version.json dosyasını okur ve son sürümü aynı dizine indirip uygular.
 /// </summary>
 public sealed class GitHubUpdateService : IDisposable
 {
@@ -50,6 +51,7 @@ public sealed class GitHubUpdateService : IDisposable
     ];
 
     private readonly HttpClient _http;
+    private readonly HttpClient _noRedirectHttp;
 
     public string CurrentVersionString { get; }
     public Version CurrentVersion { get; }
@@ -60,40 +62,30 @@ public sealed class GitHubUpdateService : IDisposable
         CurrentVersion = new Version(v.Major, v.Minor, Math.Max(0, v.Build));
         CurrentVersionString = $"{CurrentVersion.Major}.{CurrentVersion.Minor}.{CurrentVersion.Build}";
 
-        // Aynı dizinde version.json varsa ve geçerliyse daha yeni olanı temel al
-        string localVerJson = Path.Combine(AppContext.BaseDirectory, "version.json");
-        if (File.Exists(localVerJson))
-        {
-            try
-            {
-                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(localVerJson));
-                if (doc.RootElement.TryGetProperty("version", out JsonElement verEl) &&
-                    TryParseSemVer(verEl.GetString(), out Version? parsed) && parsed != null && parsed > CurrentVersion)
-                {
-                    CurrentVersion = parsed;
-                    CurrentVersionString = $"{parsed.Major}.{parsed.Minor}.{parsed.Build}";
-                }
-            }
-            catch { }
-        }
-
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd($"RazerBarracudaXDriver/{CurrentVersionString}");
-        _http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        _http.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
+
+        _noRedirectHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(10)
+        };
+        _noRedirectHttp.DefaultRequestHeaders.UserAgent.ParseAdd($"RazerBarracudaXDriver/{CurrentVersionString}");
+        _noRedirectHttp.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
     }
 
     public async Task<UpdateCheckResult> CheckForUpdatesAsync(CancellationToken ct = default)
     {
         try
         {
-            // 1. Önce GitHub Releases (latest) kontrolü
-            UpdateCheckResult? releaseResult = await TryCheckLatestReleaseAsync(ct).ConfigureAwait(false);
+            // 1. Önce GitHub Releases/latest HTTP 302 yönlendirmesini kontrol et (API rate-limit'i YOKTUR)
+            UpdateCheckResult? releaseResult = await TryCheckLatestReleaseRedirectAsync(ct).ConfigureAwait(false);
             if (releaseResult != null && releaseResult.IsUpdateAvailable)
                 return releaseResult;
 
-            // 2. Doğrudan branch push (main / master) kontrolü
-            UpdateCheckResult? branchResult = await TryCheckBranchFilesAsync("main", ct).ConfigureAwait(false)
-                ?? await TryCheckBranchFilesAsync("master", ct).ConfigureAwait(false);
+            // 2. main / master branch üzerindeki version.json dosyasını raw.githubusercontent.com'dan oku (API rate-limit'i YOKTUR)
+            UpdateCheckResult? branchResult = await TryCheckRawBranchAsync("main", ct).ConfigureAwait(false)
+                ?? await TryCheckRawBranchAsync("master", ct).ConfigureAwait(false);
 
             if (branchResult != null)
                 return branchResult;
@@ -117,189 +109,122 @@ public sealed class GitHubUpdateService : IDisposable
         }
     }
 
-    private async Task<UpdateCheckResult?> TryCheckLatestReleaseAsync(CancellationToken ct)
+    private async Task<UpdateCheckResult?> TryCheckLatestReleaseRedirectAsync(CancellationToken ct)
     {
-        string url = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
-        using HttpResponseMessage resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode) return null;
-
-        using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-        JsonElement root = doc.RootElement;
-
-        string tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "") : "";
-        if (!TryParseSemVer(tag, out Version? remoteVer) || remoteVer == null || remoteVer <= CurrentVersion)
-            return null;
-
-        var downloads = new List<UpdateDownloadFile>();
-        if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
+        try
         {
-            foreach (JsonElement asset in assetsEl.EnumerateArray())
+            using var req = new HttpRequestMessage(HttpMethod.Head, $"{RepoUrl}/releases/latest");
+            using HttpResponseMessage resp = await _noRedirectHttp.SendAsync(req, ct).ConfigureAwait(false);
+            if (resp.StatusCode is not (HttpStatusCode.Found or HttpStatusCode.MovedPermanently or HttpStatusCode.TemporaryRedirect))
+                return null;
+
+            string? location = resp.Headers.Location?.ToString();
+            if (string.IsNullOrEmpty(location)) return null;
+
+            const string marker = "/releases/tag/";
+            int idx = location.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+
+            string tag = location[(idx + marker.Length)..].Trim('/');
+            if (!TryParseSemVer(tag, out Version? remoteVer) || remoteVer == null || remoteVer <= CurrentVersion)
+                return null;
+
+            // Release altında tek dosya RazerBarracudaXDriver.exe eki var mı kontrol et
+            string assetUrl = $"{RepoUrl}/releases/download/{Uri.EscapeDataString(tag)}/RazerBarracudaXDriver.exe";
+            using var assetCheck = new HttpRequestMessage(HttpMethod.Head, assetUrl);
+            using HttpResponseMessage assetResp = await _noRedirectHttp.SendAsync(assetCheck, ct).ConfigureAwait(false);
+            bool hasExeAsset = assetResp.IsSuccessStatusCode ||
+                               assetResp.StatusCode is HttpStatusCode.Found or HttpStatusCode.TemporaryRedirect;
+
+            List<UpdateDownloadFile> files;
+            string sourceDesc;
+            if (hasExeAsset)
             {
-                string name = asset.TryGetProperty("name", out var n) ? (n.GetString() ?? "") : "";
-                string dl = asset.TryGetProperty("browser_download_url", out var u) ? (u.GetString() ?? "") : "";
-                if (string.IsNullOrEmpty(dl)) continue;
-
-                if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                {
-                    downloads.Add(new UpdateDownloadFile
-                    {
-                        FileName = "RazerBarracudaXDriver.exe",
-                        DownloadUrl = dl
-                    });
-                    break;
-                }
+                files = [new UpdateDownloadFile { FileName = "RazerBarracudaXDriver.exe", DownloadUrl = assetUrl }];
+                sourceDesc = $"GitHub Release ({tag})";
             }
+            else
+            {
+                files = BuildRawBranchDownloadList("main");
+                sourceDesc = $"GitHub Release ({tag}) / main";
+            }
+
+            return new UpdateCheckResult
+            {
+                IsUpdateAvailable = true,
+                CurrentVersion = CurrentVersionString,
+                LatestVersion = $"{remoteVer.Major}.{remoteVer.Minor}.{remoteVer.Build}",
+                Summary = $"Yeni GitHub sürümü yayınlandı: {tag}",
+                SourceDescription = sourceDesc,
+                FilesToDownload = files
+            };
         }
-
-        if (downloads.Count == 0) return null;
-
-        string notes = root.TryGetProperty("body", out var bodyEl) ? (bodyEl.GetString() ?? "").Trim() : "";
-        return new UpdateCheckResult
+        catch
         {
-            IsUpdateAvailable = true,
-            CurrentVersion = CurrentVersionString,
-            LatestVersion = $"{remoteVer.Major}.{remoteVer.Minor}.{remoteVer.Build}",
-            Summary = string.IsNullOrEmpty(notes) ? $"Yeni GitHub sürümü mevcut: v{remoteVer}" : notes,
-            SourceDescription = $"GitHub Release ({tag})",
-            FilesToDownload = downloads
-        };
+            return null;
+        }
     }
 
-    private async Task<UpdateCheckResult?> TryCheckBranchFilesAsync(string branch, CancellationToken ct)
+    private async Task<UpdateCheckResult?> TryCheckRawBranchAsync(string branch, CancellationToken ct)
     {
-        string contentsUrl = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/contents?ref={branch}";
-        using HttpResponseMessage resp = await _http.GetAsync(contentsUrl, ct).ConfigureAwait(false);
+        long cb = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string verUrl = $"https://raw.githubusercontent.com/{RepoOwner}/{RepoName}/refs/heads/{branch}/version.json?cb={cb}";
+
+        using HttpResponseMessage resp = await _http.GetAsync(verUrl, ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode) return null;
 
-        using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-        if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
+        string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = JsonDocument.Parse(json);
 
-        var repoFiles = new Dictionary<string, (string Sha, string DownloadUrl)>(StringComparer.OrdinalIgnoreCase);
-        foreach (JsonElement item in doc.RootElement.EnumerateArray())
-        {
-            string name = item.TryGetProperty("name", out var n) ? (n.GetString() ?? "") : "";
-            string sha = item.TryGetProperty("sha", out var s) ? (s.GetString() ?? "") : "";
-            string dl = item.TryGetProperty("download_url", out var u) ? (u.GetString() ?? "") : "";
-            if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(dl))
-                repoFiles[name] = (sha, dl);
-        }
+        string? verRaw = doc.RootElement.TryGetProperty("version", out var vEl) ? vEl.GetString() : null;
+        string notes = doc.RootElement.TryGetProperty("notes", out var nEl) ? (nEl.GetString() ?? "") : "";
 
-        if (!repoFiles.ContainsKey("RazerBarracudaXDriver.exe"))
+        if (!TryParseSemVer(verRaw, out Version? remoteVer) || remoteVer == null)
             return null;
 
-        // 2a. version.json varsa sürümü kontrol et
-        Version? remoteVersion = null;
-        string remoteNotes = string.Empty;
-        if (repoFiles.TryGetValue("version.json", out var verFile))
-        {
-            try
-            {
-                string verContent = await _http.GetStringAsync(verFile.DownloadUrl, ct).ConfigureAwait(false);
-                using JsonDocument verDoc = JsonDocument.Parse(verContent);
-                if (verDoc.RootElement.TryGetProperty("version", out var vEl) &&
-                    TryParseSemVer(vEl.GetString(), out Version? parsed))
-                {
-                    remoteVersion = parsed;
-                }
-                if (verDoc.RootElement.TryGetProperty("notes", out var nEl))
-                    remoteNotes = nEl.GetString() ?? string.Empty;
-            }
-            catch { }
-        }
-
-        bool updateByVersion = remoteVersion != null && remoteVersion > CurrentVersion;
-
-        // 2b. version.json artırılmadan doğrudan .dll / .exe pushlandıysa Git Blob SHA + commit tarihini karşılaştır
-        bool updateByHash = false;
-        string targetBinary = repoFiles.ContainsKey("RazerBarracudaXDriver.dll")
-            ? "RazerBarracudaXDriver.dll"
-            : "RazerBarracudaXDriver.exe";
-
-        string localBinaryPath = Path.Combine(AppContext.BaseDirectory, targetBinary);
-        if (!updateByVersion && File.Exists(localBinaryPath) && repoFiles.TryGetValue(targetBinary, out var remoteBin))
-        {
-            string localSha = ComputeGitBlobSha1(localBinaryPath);
-            if (!string.Equals(localSha, remoteBin.Sha, StringComparison.OrdinalIgnoreCase))
-            {
-                // Geliştiricinin henüz pushlamadığı yerel derlemesinde yanlış uyarı vermemek için son commit tarihini kontrol et
-                DateTime? remoteCommitUtc = await TryGetFileCommitDateUtcAsync(branch, targetBinary, ct).ConfigureAwait(false);
-                DateTime localWriteUtc = File.GetLastWriteTimeUtc(localBinaryPath);
-                if (!remoteCommitUtc.HasValue || remoteCommitUtc.Value > localWriteUtc.AddSeconds(30))
-                    updateByHash = true;
-            }
-        }
-
-        if (!updateByVersion && !updateByHash)
+        string latestStr = $"{remoteVer.Major}.{remoteVer.Minor}.{remoteVer.Build}";
+        if (remoteVer <= CurrentVersion)
         {
             return new UpdateCheckResult
             {
                 IsUpdateAvailable = false,
                 CurrentVersion = CurrentVersionString,
-                LatestVersion = remoteVersion != null
-                    ? $"{remoteVersion.Major}.{remoteVersion.Minor}.{remoteVersion.Build}"
-                    : CurrentVersionString,
+                LatestVersion = latestStr,
                 Summary = $"Güncel sürüm kullanıyorsunuz (v{CurrentVersionString})."
             };
         }
-
-        var filesToDownload = new List<UpdateDownloadFile>();
-        foreach (string fname in RuntimeFileNames)
-        {
-            if (repoFiles.TryGetValue(fname, out var f))
-            {
-                filesToDownload.Add(new UpdateDownloadFile
-                {
-                    FileName = fname,
-                    DownloadUrl = f.DownloadUrl
-                });
-            }
-        }
-
-        string latestLabel = remoteVersion != null
-            ? $"{remoteVersion.Major}.{remoteVersion.Minor}.{remoteVersion.Build}"
-            : $"{CurrentVersionString}+";
 
         return new UpdateCheckResult
         {
             IsUpdateAvailable = true,
             CurrentVersion = CurrentVersionString,
-            LatestVersion = latestLabel,
-            Summary = string.IsNullOrWhiteSpace(remoteNotes)
-                ? $"GitHub ({branch}) üzerinde yeni güncelleme bulundu!"
-                : remoteNotes,
+            LatestVersion = latestStr,
+            Summary = string.IsNullOrWhiteSpace(notes)
+                ? $"GitHub ({branch}) üzerinde yeni sürüm mevcut: v{latestStr}"
+                : notes,
             SourceDescription = $"GitHub ({branch})",
-            FilesToDownload = filesToDownload
+            FilesToDownload = BuildRawBranchDownloadList(branch)
         };
     }
 
-    private async Task<DateTime?> TryGetFileCommitDateUtcAsync(string branch, string path, CancellationToken ct)
+    private static List<UpdateDownloadFile> BuildRawBranchDownloadList(string branch)
     {
-        try
+        long cb = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var list = new List<UpdateDownloadFile>(RuntimeFileNames.Length);
+        foreach (string fname in RuntimeFileNames)
         {
-            string url = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/commits?sha={branch}&path={Uri.EscapeDataString(path)}&per_page=1";
-            using HttpResponseMessage resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return null;
-
-            using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-            if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
-                return null;
-
-            JsonElement first = doc.RootElement[0];
-            if (first.TryGetProperty("commit", out var c) &&
-                c.TryGetProperty("committer", out var cm) &&
-                cm.TryGetProperty("date", out var dt) &&
-                DateTime.TryParse(dt.GetString(), null, System.Globalization.DateTimeStyles.AdjustToUniversal, out DateTime parsed))
+            list.Add(new UpdateDownloadFile
             {
-                return parsed;
-            }
+                FileName = fname,
+                DownloadUrl = $"https://raw.githubusercontent.com/{RepoOwner}/{RepoName}/refs/heads/{branch}/{fname}?cb={cb}"
+            });
         }
-        catch { }
-        return null;
+        return list;
     }
 
     /// <summary>
-    /// Yeni sürüm dosyalarını geçici dizine indirir, doğrular ve mevcut uygulama dizinine uygulayıp
-    /// uygulamayı otomatik olarak yeniden başlatan güncelleyiciyi çalıştırır.
+    /// Yeni sürüm dosyalarını geçici dizine indirir, PE (.exe) başlığını doğrular ve
+    /// mevcut uygulama dizinine kopyalayıp uygulamayı otomatik yeniden başlatır.
     /// </summary>
     public async Task<(bool ReadyToRestart, string Message)> DownloadAndStageUpdateAsync(
         UpdateCheckResult update,
@@ -323,7 +248,13 @@ public sealed class GitHubUpdateService : IDisposable
                 progress?.Report((i * 100 / totalFiles, $"İndiriliyor ({i + 1}/{totalFiles}): {file.FileName}"));
 
                 using HttpResponseMessage resp = await _http.GetAsync(file.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                resp.EnsureSuccessStatusCode();
+                if (!resp.IsSuccessStatusCode)
+                {
+                    // version.json opsiyonel olabilir, ancak .exe / .dll zorunlu
+                    if (file.FileName.Equals("version.json", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    resp.EnsureSuccessStatusCode();
+                }
 
                 long? totalBytes = resp.Content.Headers.ContentLength;
                 await using Stream src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -345,7 +276,6 @@ public sealed class GitHubUpdateService : IDisposable
                 }
             }
 
-            // İndirilen .exe dosyasının geçerli Windows PE (MZ) dosyası olduğunu doğrula
             string stagedExe = Path.Combine(stagingDir, "RazerBarracudaXDriver.exe");
             if (!File.Exists(stagedExe))
                 return (false, "İndirilen pakette RazerBarracudaXDriver.exe bulunamadı.");
@@ -406,16 +336,6 @@ public sealed class GitHubUpdateService : IDisposable
         }
     }
 
-    public static string ComputeGitBlobSha1(string filePath)
-    {
-        byte[] content = File.ReadAllBytes(filePath);
-        byte[] header = Encoding.ASCII.GetBytes($"blob {content.Length}\0");
-        byte[] full = new byte[header.Length + content.Length];
-        Buffer.BlockCopy(header, 0, full, 0, header.Length);
-        Buffer.BlockCopy(content, 0, full, header.Length, content.Length);
-        return Convert.ToHexString(SHA1.HashData(full)).ToLowerInvariant();
-    }
-
     public static bool TryParseSemVer(string? raw, out Version? version)
     {
         version = null;
@@ -428,5 +348,9 @@ public sealed class GitHubUpdateService : IDisposable
         return true;
     }
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _http.Dispose();
+        _noRedirectHttp.Dispose();
+    }
 }

@@ -23,7 +23,10 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: Build Release
-        run: dotnet build RazerBarracudaXDriver.csproj -c Release
+        shell: pwsh
+        run: |
+          $v = (Get-Content version.json -Raw | ConvertFrom-Json).version
+          dotnet build RazerBarracudaXDriver.csproj -c Release -p:Version=$v
 
       - name: Run Protocol Self-Test
         shell: pwsh
@@ -32,14 +35,10 @@ jobs:
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
 
       - name: Publish Standalone Single-File EXE (win-x64)
-        run: >
-          dotnet publish RazerBarracudaXDriver.csproj -c Release -r win-x64
-          --self-contained true
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:DebugType=none
-          -p:DebugSymbols=false
-          -o ./publish/win-x64
+        shell: pwsh
+        run: |
+          $v = (Get-Content version.json -Raw | ConvertFrom-Json).version
+          dotnet publish RazerBarracudaXDriver.csproj -c Release -r win-x64 --self-contained true -p:Version=$v -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:DebugSymbols=false -o ./publish/win-x64
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
