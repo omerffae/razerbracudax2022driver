@@ -1,0 +1,8 @@
+bin/
+obj/
+publish/
+.vs/
+*.user
+*.pdb
+probe_result.txt
+NuGet.Config

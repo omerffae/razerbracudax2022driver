@@ -1,0 +1,50 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Razer Koyu (Obsidian Dark + Neon Green) -->
+    <Color x:Key="AccentColor">#44D62C</Color>
+    <Color x:Key="AccentHoverColor">#5BE544</Color>
+    <Color x:Key="AccentPressedColor">#34B220</Color>
+
+    <SolidColorBrush x:Key="BgPrimaryBrush" Color="#0B0E12"/>
+    <SolidColorBrush x:Key="BgSidebarBrush" Color="#0F1319"/>
+    <SolidColorBrush x:Key="BgCardBrush" Color="#151A22"/>
+    <SolidColorBrush x:Key="BgCardInnerBrush" Color="#10141B"/>
+    <SolidColorBrush x:Key="BgCanvasBrush" Color="#0E1218"/>
+    <SolidColorBrush x:Key="BgFooterBrush" Color="#0D1117"/>
+    <SolidColorBrush x:Key="BgInputBrush" Color="#10141B"/>
+    <SolidColorBrush x:Key="BgButtonSecondaryBrush" Color="#1C232D"/>
+    <SolidColorBrush x:Key="BgButtonSecondaryHoverBrush" Color="#26303E"/>
+    <SolidColorBrush x:Key="BgNavHoverBrush" Color="#18202B"/>
+    <SolidColorBrush x:Key="BgTrackBrush" Color="#232C38"/>
+    <SolidColorBrush x:Key="BgRingInnerBrush" Color="#0F141B"/>
+    <SolidColorBrush x:Key="BgBadgeBrush" Color="#161D26"/>
+    <SolidColorBrush x:Key="BgChipBrush" Color="#1D2733"/>
+
+    <SolidColorBrush x:Key="BorderSubtleBrush" Color="#232B36"/>
+    <SolidColorBrush x:Key="BorderControlBrush" Color="#2D3748"/>
+    <SolidColorBrush x:Key="BorderInnerBrush" Color="#1F2733"/>
+
+    <SolidColorBrush x:Key="RazerGreenBrush" Color="#44D62C"/>
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#5BE544"/>
+    <SolidColorBrush x:Key="AccentPressedBrush" Color="#34B220"/>
+    <SolidColorBrush x:Key="RazerGreenSoftBrush" Color="#2244D62C"/>
+    <SolidColorBrush x:Key="NavActiveBgBrush" Color="#1844D62C"/>
+    <SolidColorBrush x:Key="PrimaryBtnTextBrush" Color="#071005"/>
+    <SolidColorBrush x:Key="SliderThumbFillBrush" Color="#F8FAFC"/>
+    <SolidColorBrush x:Key="SwitchThumbOffBrush" Color="#CBD5E1"/>
+
+    <SolidColorBrush x:Key="CyanAccentBrush" Color="#38BDF8"/>
+    <SolidColorBrush x:Key="CyanSoftBrush" Color="#1A38BDF8"/>
+    <SolidColorBrush x:Key="AmberAccentBrush" Color="#F59E0B"/>
+    <SolidColorBrush x:Key="DangerBrush" Color="#EF4444"/>
+    <SolidColorBrush x:Key="DangerSoftBrush" Color="#24EF4444"/>
+
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F1F5F9"/>
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#94A3B8"/>
+    <SolidColorBrush x:Key="TextMutedBrush" Color="#64748B"/>
+    <SolidColorBrush x:Key="ListRowHoverBrush" Color="#18222F"/>
+    <SolidColorBrush x:Key="ListHeaderBgBrush" Color="#141922"/>
+    <SolidColorBrush x:Key="GridLineBrush" Color="#3594A3B8"/>
+
+</ResourceDictionary>
