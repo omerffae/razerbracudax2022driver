@@ -8,6 +8,7 @@ using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -83,9 +84,18 @@ public sealed class GitHubUpdateService : IDisposable
             if (releaseResult != null && releaseResult.IsUpdateAvailable)
                 return releaseResult;
 
-            // 2. main / master branch üzerindeki version.json dosyasını raw.githubusercontent.com'dan oku (API rate-limit'i YOKTUR)
-            UpdateCheckResult? branchResult = await TryCheckRawBranchAsync("main", ct).ConfigureAwait(false)
-                ?? await TryCheckRawBranchAsync("master", ct).ConfigureAwait(false);
+            // 2. Git Smart HTTP (info/refs) ile anlık (0 ms önbelleksiz, rate-limit'siz) son commit SHA'yı al
+            (string? commitSha, string? branchName) = await TryResolveHeadCommitShaAsync(ct).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(commitSha))
+            {
+                UpdateCheckResult? shaResult = await TryCheckRawRefAsync(commitSha, $"GitHub ({branchName ?? "main"} @ {commitSha[..7]})", ct).ConfigureAwait(false);
+                if (shaResult != null)
+                    return shaResult;
+            }
+
+            // 3. Yedek: doğrudan refs/heads/main veya master üzerinden oku
+            UpdateCheckResult? branchResult = await TryCheckRawRefAsync("refs/heads/main", "GitHub (main)", ct).ConfigureAwait(false)
+                ?? await TryCheckRawRefAsync("refs/heads/master", "GitHub (master)", ct).ConfigureAwait(false);
 
             if (branchResult != null)
                 return branchResult;
@@ -145,7 +155,8 @@ public sealed class GitHubUpdateService : IDisposable
             }
             else
             {
-                files = BuildRawBranchDownloadList("main");
+                (string? sha, _) = await TryResolveHeadCommitShaAsync(ct).ConfigureAwait(false);
+                files = BuildRawRefDownloadList(string.IsNullOrEmpty(sha) ? "refs/heads/main" : sha);
                 sourceDesc = $"GitHub Release ({tag}) / main";
             }
 
@@ -165,10 +176,28 @@ public sealed class GitHubUpdateService : IDisposable
         }
     }
 
-    private async Task<UpdateCheckResult?> TryCheckRawBranchAsync(string branch, CancellationToken ct)
+    private async Task<(string? CommitSha, string? Branch)> TryResolveHeadCommitShaAsync(CancellationToken ct)
+    {
+        try
+        {
+            long cb = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            string url = $"{RepoUrl}.git/info/refs?service=git-upload-pack&cb={cb}";
+            using HttpResponseMessage resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return (null, null);
+
+            string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            Match m = Regex.Match(body, @"([0-9a-f]{40})\s+refs/heads/(main|master)\b", RegexOptions.IgnoreCase);
+            if (m.Success)
+                return (m.Groups[1].Value, m.Groups[2].Value);
+        }
+        catch { }
+        return (null, null);
+    }
+
+    private async Task<UpdateCheckResult?> TryCheckRawRefAsync(string gitRef, string sourceDesc, CancellationToken ct)
     {
         long cb = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        string verUrl = $"https://raw.githubusercontent.com/{RepoOwner}/{RepoName}/refs/heads/{branch}/version.json?cb={cb}";
+        string verUrl = $"https://raw.githubusercontent.com/{RepoOwner}/{RepoName}/{gitRef}/version.json?cb={cb}";
 
         using HttpResponseMessage resp = await _http.GetAsync(verUrl, ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode) return null;
@@ -200,14 +229,14 @@ public sealed class GitHubUpdateService : IDisposable
             CurrentVersion = CurrentVersionString,
             LatestVersion = latestStr,
             Summary = string.IsNullOrWhiteSpace(notes)
-                ? $"GitHub ({branch}) üzerinde yeni sürüm mevcut: v{latestStr}"
+                ? $"{sourceDesc} üzerinde yeni sürüm mevcut: v{latestStr}"
                 : notes,
-            SourceDescription = $"GitHub ({branch})",
-            FilesToDownload = BuildRawBranchDownloadList(branch)
+            SourceDescription = sourceDesc,
+            FilesToDownload = BuildRawRefDownloadList(gitRef)
         };
     }
 
-    private static List<UpdateDownloadFile> BuildRawBranchDownloadList(string branch)
+    private static List<UpdateDownloadFile> BuildRawRefDownloadList(string gitRef)
     {
         long cb = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var list = new List<UpdateDownloadFile>(RuntimeFileNames.Length);
@@ -216,7 +245,7 @@ public sealed class GitHubUpdateService : IDisposable
             list.Add(new UpdateDownloadFile
             {
                 FileName = fname,
-                DownloadUrl = $"https://raw.githubusercontent.com/{RepoOwner}/{RepoName}/refs/heads/{branch}/{fname}?cb={cb}"
+                DownloadUrl = $"https://raw.githubusercontent.com/{RepoOwner}/{RepoName}/{gitRef}/{fname}?cb={cb}"
             });
         }
         return list;

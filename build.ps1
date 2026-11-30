@@ -1,13 +1,14 @@
 param(
-    [switch]$SelfContained
+    [switch]$SelfContained,
+    [switch]$NoRelaunch
 )
 
 $ErrorActionPreference = "Stop"
 
 # version.json'daki surum numarasini otomatik olarak derlemeye aktar
-$appVersion = "1.1.0"
+$appVersion = "1.1.5"
 if (Test-Path ".\version.json") {
-    $vj = Get-Content ".\version.json" -Raw | ConvertFrom-Json
+    $vj = Get-Content ".\version.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($vj.version) { $appVersion = $vj.version }
 }
 
@@ -21,12 +22,45 @@ if ($SelfContained) {
 }
 else {
     dotnet build RazerBarracudaXDriver.csproj -c Release -p:Version=$appVersion
-    Copy-Item -Force `
-        .\bin\Release\net10.0-windows\RazerBarracudaXDriver.exe,
-        .\bin\Release\net10.0-windows\RazerBarracudaXDriver.dll,
-        .\bin\Release\net10.0-windows\RazerBarracudaXDriver.deps.json,
-        .\bin\Release\net10.0-windows\RazerBarracudaXDriver.runtimeconfig.json `
-        -Destination .
+
+    # Uygulama aciksa (veya sistem tepsisindeyse) dosya kilidini acmak icin kapat
+    $running = @(Get-Process -Name "RazerBarracudaXDriver" -ErrorAction SilentlyContinue)
+    $wasRunning = $running.Count -gt 0
+    if ($wasRunning) {
+        Write-Host "==> Calisan uygulama kapatiliyor..." -ForegroundColor Yellow
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 20; $i++) {
+            if (-not (Get-Process -Name "RazerBarracudaXDriver" -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 200
+        }
+        Start-Sleep -Milliseconds 300
+    }
+
+    $files = @(
+        "RazerBarracudaXDriver.exe",
+        "RazerBarracudaXDriver.dll",
+        "RazerBarracudaXDriver.deps.json",
+        "RazerBarracudaXDriver.runtimeconfig.json"
+    )
+    foreach ($f in $files) {
+        $src = Join-Path ".\bin\Release\net10.0-windows" $f
+        $dst = Join-Path "." $f
+        $copied = $false
+        for ($attempt = 1; $attempt -le 15; $attempt++) {
+            try {
+                [System.IO.File]::Copy((Resolve-Path $src).Path, (Join-Path $PWD $f), $true)
+                $copied = $true
+                break
+            }
+            catch {
+                Start-Sleep -Milliseconds 250
+            }
+        }
+        if (-not $copied) {
+            throw "Dosya kopyalanamadi (kilitli): $f"
+        }
+    }
+
     Write-Host "==> Ana dizindeki RazerBarracudaXDriver.exe (v$appVersion) guncellendi." -ForegroundColor Cyan
 }
 
@@ -36,3 +70,8 @@ if ($p.ExitCode -ne 0) {
     throw "Self-test basarisiz oldu (ExitCode=$($p.ExitCode))"
 }
 Write-Host "==> Basarili! (v$appVersion)" -ForegroundColor Green
+
+if (-not $SelfContained -and -not $NoRelaunch -and $wasRunning) {
+    Write-Host "==> Uygulama yeniden baslatiliyor..." -ForegroundColor Cyan
+    Start-Process -FilePath (Join-Path $PWD "RazerBarracudaXDriver.exe") -WorkingDirectory $PWD
+}
