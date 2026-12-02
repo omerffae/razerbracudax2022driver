@@ -6,273 +6,277 @@ using System.Threading.Tasks;
 namespace RazerBarracudaXDriver.Services.Audio;
 
 /// <summary>
-/// Razer Barracuda X (2022) kulaklığın arkasındaki fiziksel mikrofon mute tuşunu algılar.
-/// Kulaklık fiziksel mute tuşuna basıldığında USB mikrofon ses akışını dijital sıfıra (0) keser;
-/// bu monitör düşük CPU maliyetli paylaşımlı waveIn akışıyla fiziksel mute durumunu ve canlı mikrofon
-/// sinyal seviyesini anlık olarak izler (Discord/OBS/oyunlarla çakışmaz).
+/// %100 pasif Windows WASAPI IAudioMeterInformation monitörü.
+/// HİÇBİR waveIn / ses yakalama akışı açmaz — kulaklıkta tıp-tıp/çıtırtı sesi veya RF mod değişimi
+/// kesinlikle oluşturmaz. Hem çıkış sesi canlı görselleştirici seviyesini hem de mikrofon aktifken
+/// kulaklığın arkasındaki fiziksel mute tuşunu (dijital sıfır kesintisi) sıfır ses artefaktıyla izler.
 /// </summary>
 public sealed class PhysicalMicMonitor : IDisposable
 {
-    private const uint WAVE_FORMAT_PCM = 1;
-    private const uint WHDR_DONE = 0x00000001;
+    private const uint CLSCTX_ALL = 23;
+    private static readonly Guid IID_IAudioMeterInformation = new("C02216F6-8C67-4B5B-9D00-D008E73E0064");
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct WAVEINCAPS
-    {
-        public ushort wMid;
-        public ushort wPid;
-        public uint vDriverVersion;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
-        public string szPname;
-        public uint dwFormats;
-        public ushort wChannels;
-        public ushort wReserved1;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct WAVEFORMATEX
-    {
-        public ushort wFormatTag;
-        public ushort nChannels;
-        public uint nSamplesPerSec;
-        public uint nAvgBytesPerSec;
-        public ushort nBlockAlign;
-        public ushort wBitsPerSample;
-        public ushort cbSize;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct WAVEHDR
-    {
-        public IntPtr lpData;
-        public uint dwBufferLength;
-        public uint dwBytesRecorded;
-        public IntPtr dwUser;
-        public uint dwFlags;
-        public uint dwLoops;
-        public IntPtr lpNext;
-        public IntPtr reserved;
-    }
-
-    [DllImport("winmm.dll")]
-    private static extern uint waveInGetNumDevs();
-
-    [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
-    private static extern uint waveInGetDevCaps(IntPtr uDeviceID, out WAVEINCAPS pwic, uint cbwic);
-
-    [DllImport("winmm.dll")]
-    private static extern uint waveInOpen(out IntPtr phwi, uint uDeviceID, ref WAVEFORMATEX pwfx, IntPtr dwCallback, IntPtr dwInstance, uint fdwOpen);
-
-    [DllImport("winmm.dll")]
-    private static extern uint waveInPrepareHeader(IntPtr hwi, ref WAVEHDR pwh, uint cbwh);
-
-    [DllImport("winmm.dll")]
-    private static extern uint waveInAddBuffer(IntPtr hwi, ref WAVEHDR pwh, uint cbwh);
-
-    [DllImport("winmm.dll")]
-    private static extern uint waveInStart(IntPtr hwi);
-
-    [DllImport("winmm.dll")]
-    private static extern uint waveInStop(IntPtr hwi);
-
-    [DllImport("winmm.dll")]
-    private static extern uint waveInReset(IntPtr hwi);
-
-    [DllImport("winmm.dll")]
-    private static extern uint waveInUnprepareHeader(IntPtr hwi, ref WAVEHDR pwh, uint cbwh);
-
-    [DllImport("winmm.dll")]
-    private static extern uint waveInClose(IntPtr hwi);
-
+    private readonly object _lock = new();
     private readonly CancellationTokenSource _cts = new();
+
+    private IMMDeviceEnumerator? _enumerator;
+    private IAudioMeterInformation? _inputMeter;
+    private IAudioMeterInformation? _outputMeter;
+    private string _boundInputId = string.Empty;
+    private string _boundOutputId = string.Empty;
+    private string _targetInputId = string.Empty;
+    private string _targetOutputId = string.Empty;
+
     private volatile bool _enabled = true;
     private volatile bool _headsetOnline;
-    private volatile bool _softwareMuted;
+    private volatile bool _softwareMicMuted;
     private volatile int _inputVolume = 100;
     private volatile bool _hardwareMuted;
-    private double _liveLevel;
+    private double _liveMicLevel;
+    private double _liveOutputLevel;
+    private bool _hasObservedMicSignal;
+    private int _consecutiveZeroTicks;
     private bool _disposed;
 
     public bool IsHardwareMuted => _hardwareMuted;
-    public double LiveLevel => _liveLevel;
+    public double LiveLevel => _liveMicLevel;
+    public double LiveOutputLevel => _liveOutputLevel;
 
-    public event Action<bool, double>? MicSignalUpdated;
+    /// <summary>Params: (hardwareMicMuted, liveMicLevel 0..1, liveOutputLevel 0..1)</summary>
+    public event Action<bool, double, double>? LevelsUpdated;
 
     public void Start()
     {
-        Task.Run(() => MonitorLoop(_cts.Token));
+        Task.Run(() => MonitorLoopAsync(_cts.Token));
     }
 
-    public void UpdateContext(bool enabled, bool headsetOnline, bool softwareMuted, int inputVolumePercent)
+    public void UpdateContext(
+        bool enabled,
+        bool headsetOnline,
+        bool softwareMicMuted,
+        int inputVolumePercent,
+        string? inputDeviceId,
+        string? outputDeviceId)
     {
         _enabled = enabled;
         _headsetOnline = headsetOnline;
-        _softwareMuted = softwareMuted;
+        _softwareMicMuted = softwareMicMuted;
         _inputVolume = inputVolumePercent;
 
-        if (!enabled || !headsetOnline || softwareMuted || inputVolumePercent <= 0)
+        lock (_lock)
         {
-            bool changed = _hardwareMuted || _liveLevel > 0.001;
+            _targetInputId = inputDeviceId ?? string.Empty;
+            _targetOutputId = outputDeviceId ?? string.Empty;
+        }
+
+        if (!enabled || !headsetOnline || softwareMicMuted || inputVolumePercent <= 0)
+        {
+            _consecutiveZeroTicks = 0;
+            bool changed = _hardwareMuted || _liveMicLevel > 0.001;
             _hardwareMuted = false;
-            _liveLevel = 0;
+            _liveMicLevel = 0;
             if (changed)
-                MicSignalUpdated?.Invoke(false, 0);
+                LevelsUpdated?.Invoke(false, 0, _liveOutputLevel);
         }
     }
 
-    private void MonitorLoop(CancellationToken ct)
+    private async Task MonitorLoopAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
-        {
-            if (!_enabled || !_headsetOnline || _softwareMuted || _inputVolume <= 0)
-            {
-                ct.WaitHandle.WaitOne(400);
-                continue;
-            }
-
-            uint? devId = FindBarracudaWaveInDevice();
-            if (!devId.HasValue)
-            {
-                ct.WaitHandle.WaitOne(1500);
-                continue;
-            }
-
-            RunCaptureSession(devId.Value, ct);
-            ct.WaitHandle.WaitOne(600);
-        }
-    }
-
-    private void RunCaptureSession(uint deviceId, CancellationToken ct)
-    {
-        var fmt = new WAVEFORMATEX
-        {
-            wFormatTag = (ushort)WAVE_FORMAT_PCM,
-            nChannels = 1,
-            nSamplesPerSec = 16000,
-            wBitsPerSample = 16,
-            nBlockAlign = 2,
-            nAvgBytesPerSec = 32000,
-            cbSize = 0
-        };
-
-        if (waveInOpen(out IntPtr handle, deviceId, ref fmt, IntPtr.Zero, IntPtr.Zero, 0) != 0 || handle == IntPtr.Zero)
-            return;
-
-        // 180 ms tampon (2880 örnek * 2 bayt = 5760 bayt)
-        const int bufferBytes = 5760;
-        var data = new byte[bufferBytes];
-        GCHandle pin = GCHandle.Alloc(data, GCHandleType.Pinned);
-        var hdr = new WAVEHDR
-        {
-            lpData = pin.AddrOfPinnedObject(),
-            dwBufferLength = (uint)bufferBytes
-        };
-
-        int consecutiveZeroBuffers = 0;
-        bool prepared = false;
-
         try
         {
-            if (waveInPrepareHeader(handle, ref hdr, (uint)Marshal.SizeOf<WAVEHDR>()) != 0)
-                return;
-            prepared = true;
-
-            if (waveInStart(handle) != 0)
-                return;
-
-            while (!ct.IsCancellationRequested && _enabled && _headsetOnline && !_softwareMuted && _inputVolume > 0)
-            {
-                hdr.dwBytesRecorded = 0;
-                hdr.dwFlags &= ~WHDR_DONE;
-
-                if (waveInAddBuffer(handle, ref hdr, (uint)Marshal.SizeOf<WAVEHDR>()) != 0)
-                    break;
-
-                int waited = 0;
-                while ((hdr.dwFlags & WHDR_DONE) == 0 && waited < 450 && !ct.IsCancellationRequested)
-                {
-                    Thread.Sleep(25);
-                    waited += 25;
-                }
-
-                if ((hdr.dwFlags & WHDR_DONE) == 0)
-                    break;
-
-                if (!_enabled || !_headsetOnline || _softwareMuted || _inputVolume <= 0)
-                    break;
-
-                int samples = (int)(hdr.dwBytesRecorded / 2);
-                if (samples <= 0) continue;
-
-                int maxAbs = 0;
-                int nonZero = 0;
-                for (int i = 0; i < samples; i++)
-                {
-                    short s = BitConverter.ToInt16(data, i * 2);
-                    int abs = s == short.MinValue ? 32767 : Math.Abs(s);
-                    if (abs > maxAbs) maxAbs = abs;
-                    if (abs > 0) nonZero++;
-                }
-
-                // Fiziksel mute tuşu basılıyken mikrofon akışı dijital sıfıra düşer;
-                // açıkken sessiz odada dahi ADC taban gürültüsü yüzlerce sıfır dışı örnek üretir.
-                bool isDigitalSilence = maxAbs <= 2 && nonZero <= 8;
-                bool nextHwMuted = _hardwareMuted;
-
-                if (isDigitalSilence)
-                {
-                    consecutiveZeroBuffers++;
-                    if (consecutiveZeroBuffers >= 2)
-                        nextHwMuted = true;
-                }
-                else if (maxAbs >= 4 || nonZero >= 25)
-                {
-                    consecutiveZeroBuffers = 0;
-                    nextHwMuted = false;
-                }
-
-                // Logaritmik görsel seviye (0.0 .. 1.0)
-                double norm = nextHwMuted ? 0.0 : Math.Clamp(Math.Log10(1.0 + maxAbs / 250.0) / 2.1, 0.0, 1.0);
-                bool stateChanged = nextHwMuted != _hardwareMuted;
-                bool levelChanged = Math.Abs(norm - _liveLevel) >= 0.03;
-
-                _hardwareMuted = nextHwMuted;
-                _liveLevel = norm;
-
-                if (stateChanged || levelChanged)
-                    MicSignalUpdated?.Invoke(nextHwMuted, norm);
-            }
+            _enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
         }
         catch
         {
-            // Cihaz koparsa üst döngüde güvenli yeniden bağlan
+            return;
         }
-        finally
+
+        while (!ct.IsCancellationRequested)
         {
-            try { waveInStop(handle); } catch { }
-            try { waveInReset(handle); } catch { }
-            if (prepared)
+            try
             {
-                try { waveInUnprepareHeader(handle, ref hdr, (uint)Marshal.SizeOf<WAVEHDR>()); } catch { }
+                EnsureMetersBound();
+
+                // 1. Pasif Çıkış Sesi Canlı Seviyesi (modern ses çizgileri için)
+                double outLevel = 0;
+                IAudioMeterInformation? outMeter;
+                IAudioMeterInformation? inMeter;
+                lock (_lock)
+                {
+                    outMeter = _outputMeter;
+                    inMeter = _inputMeter;
+                }
+
+                if (outMeter != null)
+                {
+                    try
+                    {
+                        if (outMeter.GetPeakValue(out float outPeak) == 0)
+                            outLevel = NormalizePeak(outPeak, sensitivity: 1.0);
+                    }
+                    catch
+                    {
+                        ReleaseMeter(isInput: false);
+                    }
+                }
+
+                // 2. Pasif Mikrofon & Fiziksel Kulaklık Mute Tuşu Algılama
+                double micLevel = 0;
+                bool nextHwMuted = _hardwareMuted;
+
+                if (_enabled && _headsetOnline && !_softwareMicMuted && _inputVolume > 0 && inMeter != null)
+                {
+                    try
+                    {
+                        if (inMeter.GetPeakValue(out float inPeak) == 0)
+                        {
+                            if (inPeak > 0.000001f)
+                            {
+                                _hasObservedMicSignal = true;
+                                _consecutiveZeroTicks = 0;
+                                nextHwMuted = false;
+                                micLevel = NormalizePeak(inPeak, sensitivity: 2.2);
+                            }
+                            else
+                            {
+                                // Kulaklık mikrofon akışı canlı gürültü tabanı üretirken fiziksel mute tuşuna
+                                // basıldığında peak değeri anında kesin 0.000000'a düşer.
+                                if (_hasObservedMicSignal)
+                                {
+                                    _consecutiveZeroTicks++;
+                                    if (_consecutiveZeroTicks >= 4) // ~480 ms kesin dijital sıfır
+                                        nextHwMuted = true;
+                                }
+                                micLevel = 0;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        ReleaseMeter(isInput: true);
+                    }
+                }
+                else
+                {
+                    _consecutiveZeroTicks = 0;
+                    nextHwMuted = false;
+                    micLevel = 0;
+                }
+
+                bool hwChanged = nextHwMuted != _hardwareMuted;
+                bool micChanged = Math.Abs(micLevel - _liveMicLevel) >= 0.015 || (micLevel == 0 && _liveMicLevel > 0);
+                bool outChanged = Math.Abs(outLevel - _liveOutputLevel) >= 0.015 || (outLevel == 0 && _liveOutputLevel > 0);
+
+                _hardwareMuted = nextHwMuted;
+                _liveMicLevel = micLevel;
+                _liveOutputLevel = outLevel;
+
+                if (hwChanged || micChanged || outChanged)
+                    LevelsUpdated?.Invoke(nextHwMuted, micLevel, outLevel);
             }
-            try { waveInClose(handle); } catch { }
-            pin.Free();
+            catch
+            {
+                // Cihaz çıkarılırsa sessizce bekle ve sonraki turda yeniden bağlan
+            }
+
+            try
+            {
+                await Task.Delay(120, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
         }
     }
 
-    private static uint? FindBarracudaWaveInDevice()
+    private void EnsureMetersBound()
     {
-        uint count = waveInGetNumDevs();
-        for (uint i = 0; i < count; i++)
+        lock (_lock)
         {
-            if (waveInGetDevCaps((IntPtr)i, out WAVEINCAPS caps, (uint)Marshal.SizeOf<WAVEINCAPS>()) == 0)
+            if (_enumerator == null) return;
+
+            if (!string.Equals(_boundInputId, _targetInputId, StringComparison.OrdinalIgnoreCase))
             {
-                string name = caps.szPname ?? string.Empty;
-                if (name.Contains("Barracuda", StringComparison.OrdinalIgnoreCase))
-                    return i;
+                ReleaseMeterLocked(isInput: true);
+                _hasObservedMicSignal = false;
+                _consecutiveZeroTicks = 0;
+                if (!string.IsNullOrEmpty(_targetInputId))
+                {
+                    _inputMeter = ActivateMeterLocked(_targetInputId);
+                    _boundInputId = _targetInputId;
+                }
+            }
+
+            if (!string.Equals(_boundOutputId, _targetOutputId, StringComparison.OrdinalIgnoreCase))
+            {
+                ReleaseMeterLocked(isInput: false);
+                if (!string.IsNullOrEmpty(_targetOutputId))
+                {
+                    _outputMeter = ActivateMeterLocked(_targetOutputId);
+                    _boundOutputId = _targetOutputId;
+                }
             }
         }
+    }
+
+    private IAudioMeterInformation? ActivateMeterLocked(string deviceId)
+    {
+        if (_enumerator == null || string.IsNullOrEmpty(deviceId)) return null;
+        try
+        {
+            if (_enumerator.GetDevice(deviceId, out IMMDevice dev) != 0 || dev == null)
+                return null;
+            try
+            {
+                Guid iid = IID_IAudioMeterInformation;
+                if (dev.Activate(ref iid, CLSCTX_ALL, IntPtr.Zero, out object obj) == 0 &&
+                    obj is IAudioMeterInformation meter)
+                {
+                    return meter;
+                }
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(dev);
+            }
+        }
+        catch { }
         return null;
+    }
+
+    private void ReleaseMeter(bool isInput)
+    {
+        lock (_lock) ReleaseMeterLocked(isInput);
+    }
+
+    private void ReleaseMeterLocked(bool isInput)
+    {
+        if (isInput)
+        {
+            if (_inputMeter != null)
+            {
+                try { Marshal.ReleaseComObject(_inputMeter); } catch { }
+                _inputMeter = null;
+            }
+            _boundInputId = string.Empty;
+        }
+        else
+        {
+            if (_outputMeter != null)
+            {
+                try { Marshal.ReleaseComObject(_outputMeter); } catch { }
+                _outputMeter = null;
+            }
+            _boundOutputId = string.Empty;
+        }
+    }
+
+    private static double NormalizePeak(float peak, double sensitivity)
+    {
+        if (peak <= 0.00005f) return 0;
+        double scaled = Math.Pow(Math.Clamp(peak * sensitivity, 0.0, 1.0), 0.55);
+        return Math.Clamp(scaled, 0.0, 1.0);
     }
 
     public void Dispose()
@@ -281,5 +285,16 @@ public sealed class PhysicalMicMonitor : IDisposable
         _disposed = true;
         _cts.Cancel();
         _cts.Dispose();
+
+        lock (_lock)
+        {
+            ReleaseMeterLocked(isInput: true);
+            ReleaseMeterLocked(isInput: false);
+            if (_enumerator != null)
+            {
+                try { Marshal.ReleaseComObject(_enumerator); } catch { }
+                _enumerator = null;
+            }
+        }
     }
 }

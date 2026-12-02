@@ -75,6 +75,15 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // Canlı donanım komut yazma/doğrulama/geri yükleme testi (CLI)
+        if (args.Any(a => string.Equals(a, "--test-hw", StringComparison.OrdinalIgnoreCase)))
+        {
+            AttachConsole(-1);
+            RunHardwareControlTest();
+            Environment.Exit(0);
+            return;
+        }
+
         // GitHub güncelleme kontrol testi (CLI)
         if (args.Any(a => string.Equals(a, "--check-update", StringComparison.OrdinalIgnoreCase)))
         {
@@ -201,6 +210,60 @@ public partial class App : System.Windows.Application
             File.WriteAllText(probeLog, output);
         }
         catch { }
+    }
+
+    private static void RunHardwareControlTest()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("=== Canli Donanim Buton / Komut Testi (SET -> READBACK -> RESTORE) ===");
+        HeadsetProtocolSnapshot? orig = BarracudaProtocol.ReadFullSnapshot(out ConnectionStatus st, out _);
+        if (orig == null)
+        {
+            sb.AppendLine($"HATA: Kulaklik bagli degil ({st})");
+            Console.WriteLine(sb);
+            try { File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "hw_test_result.txt"), sb.ToString()); } catch { }
+            return;
+        }
+
+        sb.AppendLine($"Baslangic: Bat=%{orig.BatteryPercent} EQ={orig.EqPreset} Custom=[{string.Join(",", orig.CustomEqBands)}] Standby={orig.StandbyMinutes} DND={orig.DoNotDisturb} Gaming={orig.GamingMode}");
+
+        // 1. EQ Preset test
+        EqPresetId altEq = orig.EqPreset == EqPresetId.Game ? EqPresetId.Music : EqPresetId.Game;
+        bool? eqSet = BarracudaProtocol.WriteSettings([(BarracudaProtocol.CmdEqPreset, [(byte)altEq])], out _);
+        bool? eqRestore = BarracudaProtocol.WriteSettings([(BarracudaProtocol.CmdEqPreset, [(byte)orig.EqPreset])], out _);
+        sb.AppendLine($"[EQ Preset 0x13] SET({altEq})={eqSet} | RESTORE({orig.EqPreset})={eqRestore}");
+
+        // 2. Custom EQ test
+        byte[] origBands = orig.CustomEqBands.Select(b => (byte)b).ToArray();
+        byte[] altBands = (byte[])origBands.Clone();
+        altBands[0] = (byte)(altBands[0] == 5 ? 6 : 5);
+        bool? ceqSet = BarracudaProtocol.WriteSettings([(BarracudaProtocol.CmdCustomEq, altBands)], out _);
+        bool? ceqRestore = BarracudaProtocol.WriteSettings([(BarracudaProtocol.CmdCustomEq, origBands)], out _);
+        sb.AppendLine($"[Custom EQ 0x15] SET={ceqSet} | RESTORE={ceqRestore}");
+
+        // 3. Standby test
+        int altStandby = orig.StandbyMinutes == 15 ? 30 : 15;
+        bool? sbSet = BarracudaProtocol.WriteSettings([(BarracudaProtocol.CmdStandby, [(byte)altStandby])], out _);
+        bool? sbRestore = BarracudaProtocol.WriteSettings([(BarracudaProtocol.CmdStandby, [(byte)orig.StandbyMinutes])], out _);
+        sb.AppendLine($"[Standby 0x2C]   SET({altStandby})={sbSet} | RESTORE({orig.StandbyMinutes})={sbRestore}");
+
+        // 4. DND test
+        byte altDnd = (byte)(orig.DoNotDisturb ? 0 : 1);
+        byte origDnd = (byte)(orig.DoNotDisturb ? 1 : 0);
+        bool? dndSet = BarracudaProtocol.WriteSettings([(BarracudaProtocol.CmdDoNotDisturb, [altDnd])], out _);
+        bool? dndRestore = BarracudaProtocol.WriteSettings([(BarracudaProtocol.CmdDoNotDisturb, [origDnd])], out _);
+        sb.AppendLine($"[DND 0x27]       SET({altDnd})={dndSet} | RESTORE({origDnd})={dndRestore}");
+
+        // 5. Gaming Mode test (beklenen: 2.4 GHz USB uzerinde false)
+        byte altGame = (byte)(orig.GamingMode ? 0 : 1);
+        byte origGame = (byte)(orig.GamingMode ? 1 : 0);
+        bool? gmSet = BarracudaProtocol.WriteSettings([(BarracudaProtocol.CmdGamingMode, [altGame])], out _);
+        bool? gmRestore = BarracudaProtocol.WriteSettings([(BarracudaProtocol.CmdGamingMode, [origGame])], out _);
+        sb.AppendLine($"[Gaming 0x14]    SET({altGame})={gmSet} | RESTORE({origGame})={gmRestore}");
+
+        string outText = sb.ToString();
+        Console.WriteLine(outText);
+        try { File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "hw_test_result.txt"), outText); } catch { }
     }
 
     private static void LogCrash(Exception ex)

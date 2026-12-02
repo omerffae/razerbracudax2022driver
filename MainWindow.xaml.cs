@@ -16,9 +16,9 @@ using RazerBarracudaXDriver.Services.Hid;
 using RazerBarracudaXDriver.Services.Platform;
 using RazerBarracudaXDriver.Services.Storage;
 using Brush = System.Windows.Media.Brush;
-using Brushes = System.Windows.Media.Brushes;
 using Color = System.Windows.Media.Color;
 using Point = System.Windows.Point;
+using Rectangle = System.Windows.Shapes.Rectangle;
 using Size = System.Windows.Size;
 using WpfHorizontalAlignment = System.Windows.HorizontalAlignment;
 
@@ -64,10 +64,21 @@ public partial class MainWindow : Window
     private AudioDeviceSnapshot _latestAudioState = new();
     private UpdateCheckResult? _availableUpdate;
     private bool _isUpdating;
+    private bool _isRefreshing;
+    private bool _isWritingHardware;
 
     private readonly Slider[] _eqSliders = new Slider[10];
     private readonly TextBlock[] _eqValueLabels = new TextBlock[10];
     private int[] _editingEqBands = [5, 5, 5, 5, 5, 5, 5, 5, 5, 5];
+    private bool _eqHasUnsavedEdits;
+
+    // Modern çok çubuklu canlı ses çizgileri (Output & Mic Visualizer)
+    private const int OutputBarCount = 28;
+    private const int MicBarCount = 24;
+    private readonly Rectangle[] _outputBars = new Rectangle[OutputBarCount];
+    private readonly Rectangle[] _micBars = new Rectangle[MicBarCount];
+    private readonly double[] _outputSmoothed = new double[OutputBarCount];
+    private readonly double[] _micSmoothed = new double[MicBarCount];
 
     private int _historyFilterHours = 24;
     private bool _suppressUiEvents;
@@ -76,7 +87,6 @@ public partial class MainWindow : Window
     private bool _hooksInitialized;
     private IntPtr _hidNotifyHandle = IntPtr.Zero;
 
-    // İnteraktif Tuş Atama (Keybind Recorder) durumu
     private HotkeyAction? _recordingAction;
     private uint _recordedSequentialModifiers;
 
@@ -124,8 +134,16 @@ public partial class MainWindow : Window
         SourceInitialized += (_, _) => EnsureWindowHooks();
         Loaded += (_, _) =>
         {
+            RebuildVisualizerBars();
+            UpdateSidebarBatteryBarWidth();
             RedrawEqCurve();
             RedrawHistoryChart();
+        };
+        StateChanged += (_, _) =>
+        {
+            bool isMax = WindowState == WindowState.Maximized;
+            MaximizeTitleBtn.Content = isMax ? "❐" : "□";
+            RootWindowBorder.Padding = isMax ? new Thickness(7) : new Thickness(0);
         };
         Closing += MainWindow_Closing;
 
@@ -151,6 +169,8 @@ public partial class MainWindow : Window
         Topmost = true;
         Topmost = false;
         Focus();
+        RebuildVisualizerBars();
+        UpdateSidebarBatteryBarWidth();
         RedrawEqCurve();
         RedrawHistoryChart();
     }
@@ -165,7 +185,6 @@ public partial class MainWindow : Window
         HwndSource? source = HwndSource.FromHwnd(hwnd);
         source?.AddHook(WndProc);
 
-        // USB HID tak-çıkar bildirimlerini doğrudan Windows'tan al
         var dbi = new DEV_BROADCAST_DEVICEINTERFACE
         {
             dbcc_size = Marshal.SizeOf<DEV_BROADCAST_DEVICEINTERFACE>(),
@@ -228,6 +247,7 @@ public partial class MainWindow : Window
             {
                 snap.HardwareMicMuted = _physicalMicMonitor.IsHardwareMuted;
                 snap.LiveMicLevel = _physicalMicMonitor.LiveLevel;
+                snap.LiveOutputLevel = _physicalMicMonitor.LiveOutputLevel;
                 _latestAudioState = snap;
                 SyncPhysicalMicMonitorContext();
                 ApplyAudioToUi(snap);
@@ -235,14 +255,18 @@ public partial class MainWindow : Window
             });
         };
 
-        _physicalMicMonitor.MicSignalUpdated += (hwMuted, level) =>
+        _physicalMicMonitor.LevelsUpdated += (hwMuted, micLevel, outLevel) =>
         {
             Dispatcher.BeginInvoke(() =>
             {
                 bool prevHw = _latestAudioState.HardwareMicMuted;
                 _latestAudioState.HardwareMicMuted = hwMuted;
-                _latestAudioState.LiveMicLevel = level;
+                _latestAudioState.LiveMicLevel = micLevel;
+                _latestAudioState.LiveOutputLevel = outLevel;
+
                 UpdateMicLiveVisuals(_latestAudioState);
+                UpdateOutputVisualizer(_latestAudioState.OutputMuted ? 0 : outLevel);
+
                 if (prevHw != hwMuted)
                 {
                     _trayService.UpdateState(_latestHeadsetState, _latestAudioState, _settings);
@@ -253,10 +277,7 @@ public partial class MainWindow : Window
             });
         };
 
-        _hotkeyService.HotkeyPressed += action =>
-        {
-            Dispatcher.BeginInvoke(() => HandleHotkey(action));
-        };
+        _hotkeyService.HotkeyPressed += action => Dispatcher.BeginInvoke(() => HandleHotkey(action));
 
         _hotkeyService.RecordingModifiersChanged += mods =>
         {
@@ -272,13 +293,10 @@ public partial class MainWindow : Window
             Dispatcher.BeginInvoke(() => CompleteHotkeyRecording(mods, vk, display));
         };
 
-        _hotkeyService.RecordingCancelled += () =>
-        {
-            Dispatcher.BeginInvoke(CancelHotkeyRecording);
-        };
+        _hotkeyService.RecordingCancelled += () => Dispatcher.BeginInvoke(CancelHotkeyRecording);
 
         _trayService.ShowWindowRequested += () => Dispatcher.BeginInvoke(RestoreFromTray);
-        _trayService.RefreshRequested += () => _ = _headsetService.RefreshNowAsync(fullSettings: true);
+        _trayService.RefreshRequested += () => Dispatcher.BeginInvoke(() => _ = PerformFullRefreshAsync());
         _trayService.ToggleOutputMuteRequested += () => Dispatcher.BeginInvoke(() => _audioService.ToggleOutputMute());
         _trayService.ToggleMicMuteRequested += () => Dispatcher.BeginInvoke(() => ToggleMicMuteWithFeedback());
         _trayService.EqPresetSelected += preset => Dispatcher.BeginInvoke(() => _ = ApplyEqPresetWithFeedbackAsync(preset));
@@ -291,25 +309,21 @@ public partial class MainWindow : Window
         _physicalMicMonitor.UpdateContext(
             enabled: _settings.MonitorPhysicalMicMute,
             headsetOnline: online && _latestAudioState.InputAvailable,
-            softwareMuted: _latestAudioState.InputMuted,
-            inputVolumePercent: _latestAudioState.InputVolumePercent);
+            softwareMicMuted: _latestAudioState.InputMuted,
+            inputVolumePercent: _latestAudioState.InputVolumePercent,
+            inputDeviceId: _latestAudioState.InputDeviceId,
+            outputDeviceId: _latestAudioState.OutputDeviceId);
     }
 
     private void ToggleMicMuteWithFeedback()
     {
         bool micMuted = _audioService.ToggleInputMute();
         if (micMuted)
-        {
             SetFooterStatus("Mikrofon sessize alındı.");
-        }
         else if (_physicalMicMonitor.IsHardwareMuted)
-        {
-            SetFooterStatus("Yazılım mikrofonu açıldı (Kulaklık arkasındaki fiziksel mute tuşu hâlâ kapalı).");
-        }
+            SetFooterStatus("Yazılım mikrofonu açıldı (Not: kulaklık arkasındaki fiziksel mute tuşu hâlâ kapalı).");
         else
-        {
             SetFooterStatus("Mikrofon açıldı.");
-        }
     }
 
     private void HandleHotkey(HotkeyAction action)
@@ -334,7 +348,7 @@ public partial class MainWindow : Window
         }
     }
 
-    // ==================== TEMA YÖNETİMİ (RAZER KOYU & CEREN PEMBE) ====================
+    // ==================== TEMA YÖNETİMİ ====================
 
     private void ApplyThemeAndRefresh(string themeName)
     {
@@ -346,19 +360,20 @@ public partial class MainWindow : Window
         ApplyHeadsetToUi(_latestHeadsetState);
         ApplyAudioToUi(_latestAudioState);
         ApplyHotkeysUi();
+        RebuildVisualizerBars();
         RedrawEqCurve();
         RedrawHistoryChart();
         _trayService.UpdateState(_latestHeadsetState, _latestAudioState, _settings);
 
         SetFooterStatus(ThemeManager.IsCeren
             ? "🌸 Ceren Teması (Pembe & Beyaz) etkinleştirildi."
-            : "💚 Razer Koyu Tema etkinleştirildi.");
+            : "⚡ Razer Koyu Tema etkinleştirildi.");
     }
 
     private void ApplyThemeControlsUi()
     {
         bool isCeren = ThemeManager.IsCeren;
-        QuickThemeBtn.Content = isCeren ? "💚 Razer Koyu" : "🌸 Ceren Teması";
+        QuickThemeBtn.Content = isCeren ? "⚡ Razer Koyu" : "🌸 Ceren";
         LogoBadgeText.Text = isCeren ? "🌸" : "RX";
         ThemeRazerBtn.IsChecked = !isCeren;
         ThemeCerenBtn.IsChecked = isCeren;
@@ -383,7 +398,7 @@ public partial class MainWindow : Window
             ApplyThemeAndRefresh(targetTheme);
     }
 
-    // ==================== TUŞ ATAMA SİSTEMİ (KEYBIND RECORDER) ====================
+    // ==================== TUŞ ATAMA SİSTEMİ ====================
 
     private void StartRecordHotkey_Click(object sender, RoutedEventArgs e)
     {
@@ -396,6 +411,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        Keyboard.ClearFocus();
         _recordingAction = action;
         _recordedSequentialModifiers = 0;
         _hotkeyService.BeginRecording();
@@ -494,12 +510,12 @@ public partial class MainWindow : Window
 
         if (!_settings.GlobalHotkeysEnabled)
         {
-            HotkeyHintText.Text = "Global kısayollar kapalı (Ayarlar'dan açılabilir)";
+            HotkeyHintText.Text = "Global kısayollar kapalı";
         }
         else
         {
             HotkeyHintText.Text =
-                $"Kısayollar: Mic [{_settings.Hotkeys.MicMute.DisplayText}] • Sessiz [{_settings.Hotkeys.OutputMute.DisplayText}] • Ses [{_settings.Hotkeys.VolumeUp.DisplayText} / {_settings.Hotkeys.VolumeDown.DisplayText}]";
+                $"Mic: {_settings.Hotkeys.MicMute.DisplayText}  •  Sessiz: {_settings.Hotkeys.OutputMute.DisplayText}  •  Ses: {_settings.Hotkeys.VolumeUp.DisplayText} / {_settings.Hotkeys.VolumeDown.DisplayText}";
         }
     }
 
@@ -538,7 +554,7 @@ public partial class MainWindow : Window
                 Text = "0",
                 FontSize = 11.5,
                 FontWeight = FontWeights.Bold,
-                Foreground = FindBrush("RazerGreenBrush"),
+                Foreground = FindBrush("TextSecondaryBrush"),
                 HorizontalAlignment = WpfHorizontalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 6)
             };
@@ -558,7 +574,10 @@ public partial class MainWindow : Window
                     ? FindBrush("TextSecondaryBrush")
                     : FindBrush("RazerGreenBrush");
                 if (!_suppressUiEvents)
+                {
+                    MarkEqDirty(true);
                     RedrawEqCurve();
+                }
             };
 
             var freqText = new TextBlock
@@ -567,7 +586,7 @@ public partial class MainWindow : Window
                 FontSize = 10.5,
                 Foreground = FindBrush("TextMutedBrush"),
                 HorizontalAlignment = WpfHorizontalAlignment.Center,
-                Margin = new Thickness(0, 6, 0, 0)
+                Margin = new Thickness(0, 8, 0, 0)
             };
 
             col.Children.Add(valText);
@@ -578,6 +597,13 @@ public partial class MainWindow : Window
             _eqSliders[i] = slider;
             _eqValueLabels[i] = valText;
         }
+    }
+
+    private void MarkEqDirty(bool dirty)
+    {
+        _eqHasUnsavedEdits = dirty;
+        if (EqPendingBadge != null)
+            EqPendingBadge.Visibility = dirty ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void InitializeSettingsControls()
@@ -650,6 +676,98 @@ public partial class MainWindow : Window
         }
     }
 
+    // ==================== MODERN CANLI SES ÇİZGİLERİ (VİZÜALİZER) ====================
+
+    private void RebuildVisualizerBars()
+    {
+        BuildBarArray(OutputVisualizerCanvas, _outputBars, OutputBarCount);
+        BuildBarArray(MicVisualizerCanvas, _micBars, MicBarCount);
+        UpdateOutputVisualizer(_latestAudioState.OutputMuted ? 0 : _latestAudioState.LiveOutputLevel);
+        UpdateMicVisualizer(_latestAudioState.EffectiveMicMuted ? 0 : _latestAudioState.LiveMicLevel, _latestAudioState.EffectiveMicMuted);
+    }
+
+    private void BuildBarArray(Canvas canvas, Rectangle[] bars, int count)
+    {
+        if (canvas == null) return;
+        canvas.Children.Clear();
+        double w = canvas.ActualWidth;
+        double h = canvas.ActualHeight;
+        if (w < 40 || h < 8) return;
+
+        double gap = 4.0;
+        double barW = Math.Max(3.0, (w - gap * (count - 1)) / count);
+        Brush inactiveBrush = FindBrush("BgTrackBrush");
+
+        for (int i = 0; i < count; i++)
+        {
+            var rect = new Rectangle
+            {
+                Width = barW,
+                Height = 3.5,
+                RadiusX = Math.Min(2.5, barW / 2.0),
+                RadiusY = Math.Min(2.5, barW / 2.0),
+                Fill = inactiveBrush
+            };
+            Canvas.SetLeft(rect, i * (barW + gap));
+            Canvas.SetTop(rect, (h - 3.5) / 2.0);
+            canvas.Children.Add(rect);
+            bars[i] = rect;
+        }
+    }
+
+    private void UpdateOutputVisualizer(double level)
+    {
+        UpdateSymmetricVisualizer(OutputVisualizerCanvas, _outputBars, _outputSmoothed, level, isMuted: _latestAudioState.OutputMuted);
+    }
+
+    private void UpdateMicVisualizer(double level, bool isMuted)
+    {
+        UpdateSymmetricVisualizer(MicVisualizerCanvas, _micBars, _micSmoothed, isMuted ? 0 : level, isMuted: isMuted);
+    }
+
+    private void UpdateSymmetricVisualizer(Canvas canvas, Rectangle[] bars, double[] smoothed, double level, bool isMuted)
+    {
+        if (canvas == null || bars[0] == null) return;
+        double h = canvas.ActualHeight;
+        if (h < 8) return;
+
+        int count = bars.Length;
+        double center = (count - 1) / 2.0;
+        Brush activeBrush = (Brush)FindResource("AccentVerticalGradient");
+        Brush inactiveBrush = isMuted ? FindBrush("DangerSoftBrush") : FindBrush("BgTrackBrush");
+
+        for (int i = 0; i < count; i++)
+        {
+            double dist = Math.Abs(i - center) / Math.Max(1.0, center);
+            double envelope = Math.Cos(dist * Math.PI * 0.46);
+            double wave = 0.72 + 0.28 * Math.Sin((i * 1.15) + (Environment.TickCount64 / 110.0));
+            double target = level <= 0.01 ? 0.0 : Math.Clamp(level * envelope * wave, 0.0, 1.0);
+
+            smoothed[i] = target > smoothed[i]
+                ? smoothed[i] * 0.35 + target * 0.65
+                : smoothed[i] * 0.62 + target * 0.38;
+
+            double barH = Math.Max(3.5, smoothed[i] * h);
+            bars[i].Height = barH;
+            bars[i].Fill = smoothed[i] > 0.06 ? activeBrush : inactiveBrush;
+            Canvas.SetTop(bars[i], (h - barH) / 2.0);
+        }
+    }
+
+    private void VisualizerCanvas_SizeChanged(object sender, SizeChangedEventArgs e) => RebuildVisualizerBars();
+    private void SidebarBatteryTrack_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateSidebarBatteryBarWidth();
+
+    private void UpdateSidebarBatteryBarWidth()
+    {
+        bool isOnline = _latestHeadsetState.ConnectionStatus is ConnectionStatus.Connected or ConnectionStatus.Charging;
+        int pct = _latestHeadsetState.BatteryPercent ?? 0;
+        double trackW = SidebarBatteryTrack.ActualWidth;
+        if (trackW <= 0) trackW = 158;
+        SidebarBatteryBar.Width = (isOnline && _latestHeadsetState.BatteryPercent.HasValue)
+            ? Math.Max(6, trackW * Math.Clamp(pct, 0, 100) / 100.0)
+            : 0;
+    }
+
     // ==================== UI GÜNCELLEME ====================
 
     private void ApplyHeadsetToUi(HeadsetState state)
@@ -664,11 +782,11 @@ public partial class MainWindow : Window
             (string pillText, Color accentColor, string connFriendly) = state.ConnectionStatus switch
             {
                 ConnectionStatus.Connected => ("2.4 GHz Bağlı", accentPrimary, "Bağlı (2.4 GHz)"),
-                ConnectionStatus.Charging => ("Şarj Oluyor (2.4 GHz)", chargeColor, "Şarj Oluyor"),
+                ConnectionStatus.Charging => ("Şarj Oluyor", chargeColor, "Şarj Oluyor"),
                 ConnectionStatus.Sleeping => ("Uyku Modunda", Color.FromRgb(245, 158, 11), "Uyku Modunda"),
                 ConnectionStatus.DisconnectedOrOff => ("Kapalı / Bağlı Değil", Color.FromRgb(239, 68, 68), "Kapalı / Menzil Dışı"),
                 ConnectionStatus.UnsupportedDongle => ("Desteklenmeyen Alıcı", Color.FromRgb(245, 158, 11), "Desteklenmeyen Model"),
-                _ => ("USB Alıcı Takılı Değil", Color.FromRgb(148, 163, 184), "USB Alıcı Yok")
+                _ => ("USB Alıcı Yok", Color.FromRgb(148, 163, 184), "USB Alıcı Yok")
             };
 
             var accentBrush = new SolidColorBrush(accentColor);
@@ -701,14 +819,14 @@ public partial class MainWindow : Window
             BatterySubText.Text = hasBat
                 ? (state.IsCharging ? "USB-C Şarj Aktif" : (pct <= _settings.LowBatteryThreshold ? "Düşük Pil!" : "Pil Sağlıklı"))
                 : connFriendly;
-            BatteryVoltageText.Text = hasBat && state.Millivolts.HasValue ? $"{state.Millivolts.Value} mV ({state.Millivolts.Value / 1000.0:F2} V)" : "";
+            BatteryVoltageText.Text = hasBat && state.Millivolts.HasValue ? $"{state.Millivolts.Value} mV  •  {state.Millivolts.Value / 1000.0:F2} V" : "";
 
             DrawBatteryRing(hasBat ? pct : 0, batBrush);
 
             SidebarBatteryText.Text = hasBat ? $"%{pct}" : "--%";
             SidebarBatteryText.Foreground = batBrush;
             SidebarBatteryBar.Background = batBrush;
-            SidebarBatteryBar.Width = hasBat ? Math.Max(4, 172.0 * pct / 100.0) : 0;
+            UpdateSidebarBatteryBarWidth();
 
             var (estHours, lastFull, chargeSessions) = AppDataStorageService.ComputeBatteryStats(
                 _history, hasBat ? pct : null, state.IsCharging);
@@ -721,9 +839,10 @@ public partial class MainWindow : Window
             HistStatLastFullText.Text = lastFull;
             HistStatCountText.Text = $"{_history.Count} / {chargeSessions}";
 
-            SyncEqPresetButtons(state.EqPreset, isOnline);
+            SyncEqPresetButtons(state.EqPreset, isOnline && !_isWritingHardware);
 
-            if (isOnline && state.CustomEqBands.Length == 10)
+            // Kullanıcı EQ kaydırıcılarını düzenliyorsa arka plan pil yoklaması değerleri ezmesin!
+            if (isOnline && state.CustomEqBands.Length == 10 && !_eqHasUnsavedEdits)
             {
                 Array.Copy(state.CustomEqBands, _editingEqBands, 10);
                 for (int i = 0; i < 10; i++)
@@ -736,16 +855,14 @@ public partial class MainWindow : Window
                 RedrawEqCurve();
             }
 
-            SyncStandbyButtons(state.StandbyMinutes, isOnline);
+            SyncStandbyButtons(state.StandbyMinutes, isOnline && !_isWritingHardware);
             StandbyInfoText.Text = state.StandbyMinutes == 0
                 ? "Aktif donanım ayarı: Kapalı (Otomatik kapanmaz)"
                 : $"Aktif donanım ayarı: {state.StandbyMinutes} dakika boşta kalınca kapanır";
 
-            DashGamingModeCheck.IsChecked = state.GamingMode;
-            DashGamingModeCheck.IsEnabled = isOnline;
             DashDndCheck.IsChecked = state.DoNotDisturb;
-            DashDndCheck.IsEnabled = isOnline;
-            ApplyEqButton.IsEnabled = isOnline;
+            DashDndCheck.IsEnabled = isOnline && !_isWritingHardware;
+            ApplyEqButton.IsEnabled = isOnline && !_isWritingHardware;
 
             if (!string.IsNullOrWhiteSpace(state.StatusMessage))
                 SetFooterStatus(state.StatusMessage);
@@ -774,14 +891,9 @@ public partial class MainWindow : Window
                 : FindBrush("RazerGreenBrush");
 
             OutputMuteButton.Content = snap.OutputMuted ? "🔊 Sesi Aç" : "🔇 Sessize Al";
-            OutputMuteButton.Background = snap.OutputMuted
-                ? FindBrush("DangerSoftBrush")
-                : FindBrush("BgButtonSecondaryBrush");
-            OutputMuteButton.BorderBrush = snap.OutputMuted
-                ? FindBrush("DangerBrush")
-                : FindBrush("BorderControlBrush");
+            OutputMuteButton.Tag = snap.OutputMuted ? "Muted" : "Active";
 
-            BarracudaAudioBadgeText.Text = snap.IsBarracudaOutput ? "Razer Barracuda X Aktif" : "Varsayılan Ses Çıkışı";
+            BarracudaAudioBadgeText.Text = snap.IsBarracudaOutput ? "Razer Barracuda X Aktif" : "Varsayılan Çıkış";
             BarracudaAudioBadge.BorderBrush = snap.IsBarracudaOutput
                 ? FindBrush("RazerGreenBrush")
                 : FindBrush("AmberAccentBrush");
@@ -794,6 +906,8 @@ public partial class MainWindow : Window
             InputVolumeSlider.Value = snap.InputVolumePercent;
             InputVolumePercentText.Text = $"%{snap.InputVolumePercent}";
             MicMuteButton.IsEnabled = snap.InputAvailable;
+
+            UpdateOutputVisualizer(snap.OutputMuted ? 0 : snap.LiveOutputLevel);
             UpdateMicLiveVisuals(snap);
         }
         finally
@@ -805,43 +919,34 @@ public partial class MainWindow : Window
     private void UpdateMicLiveVisuals(AudioDeviceSnapshot snap)
     {
         bool effectiveMuted = snap.EffectiveMicMuted;
-        if (snap.InputMuted && snap.HardwareMicMuted)
-            MicMuteButton.Content = "🔇 Mikrofon Kapalı";
-        else if (snap.HardwareMicMuted)
+        if (snap.HardwareMicMuted && !snap.InputMuted)
             MicMuteButton.Content = "🔇 Kulaklıktan Kapalı";
         else if (snap.InputMuted)
             MicMuteButton.Content = "🔇 Mikrofon Kapalı";
         else
             MicMuteButton.Content = "🎙 Mikrofon Açık";
 
-        MicMuteButton.Background = effectiveMuted
-            ? FindBrush("DangerBrush")
-            : FindBrush("RazerGreenBrush");
-        MicMuteButton.Foreground = effectiveMuted
-            ? Brushes.White
-            : FindBrush("PrimaryBtnTextBrush");
+        MicMuteButton.Tag = effectiveMuted ? "Muted" : "Active";
 
         if (snap.HardwareMicMuted)
         {
-            MicHardwareStatusText.Text = "Kulaklık tuşu: KAPALI";
+            MicHardwareStatusText.Text = "Kulaklık arkasındaki fiziksel mute tuşu: KAPALI";
             MicHardwareStatusText.Foreground = FindBrush("DangerBrush");
-            MicLiveLevelBar.Width = 0;
+            UpdateMicVisualizer(0, isMuted: true);
         }
         else if (snap.InputMuted)
         {
-            MicHardwareStatusText.Text = "Yazılım: SESSİZ";
+            MicHardwareStatusText.Text = "Yazılım / kısayol ile sessize alındı";
             MicHardwareStatusText.Foreground = FindBrush("DangerBrush");
-            MicLiveLevelBar.Width = 0;
+            UpdateMicVisualizer(0, isMuted: true);
         }
         else
         {
-            MicHardwareStatusText.Text = _settings.MonitorPhysicalMicMute ? "Kulaklık & Mikrofon: AÇIK" : "Canlı Sinyal:";
+            MicHardwareStatusText.Text = _settings.MonitorPhysicalMicMute
+                ? "Mikrofon açık • Pasif fiziksel mute izleme aktif"
+                : "Mikrofon açık";
             MicHardwareStatusText.Foreground = FindBrush("RazerGreenBrush");
-            MicLiveLevelBar.Background = FindBrush("RazerGreenBrush");
-            double barContainerW = 260.0;
-            if (MicLiveLevelBar.Parent is FrameworkElement parentEl && parentEl.ActualWidth > 20)
-                barContainerW = parentEl.ActualWidth;
-            MicLiveLevelBar.Width = Math.Clamp(snap.LiveMicLevel, 0.0, 1.0) * barContainerW;
+            UpdateMicVisualizer(snap.LiveMicLevel, isMuted: false);
         }
     }
 
@@ -873,13 +978,15 @@ public partial class MainWindow : Window
     private void DrawBatteryRing(int percent, Brush strokeBrush)
     {
         BatteryArcPath.Stroke = strokeBrush;
+        BatteryArcGlowPath.Stroke = strokeBrush;
         if (percent <= 0)
         {
             BatteryArcPath.Data = null;
+            BatteryArcGlowPath.Data = null;
             return;
         }
 
-        const double cx = 84, cy = 84, r = 78;
+        const double cx = 88, cy = 88, r = 81;
         double clamped = Math.Clamp(percent, 1, 100);
         double angleDeg = clamped >= 100 ? 359.9 : clamped * 3.6;
         double startRad = -Math.PI / 2.0;
@@ -900,6 +1007,7 @@ public partial class MainWindow : Window
         var geo = new PathGeometry();
         geo.Figures.Add(fig);
         BatteryArcPath.Data = geo;
+        BatteryArcGlowPath.Data = geo;
     }
 
     private void RedrawEqCurve()
@@ -907,66 +1015,86 @@ public partial class MainWindow : Window
         EqCurveCanvas.Children.Clear();
         double w = EqCurveCanvas.ActualWidth;
         double h = EqCurveCanvas.ActualHeight;
-        if (w < 40 || h < 30) return;
+        if (w < 60 || h < 40) return;
 
         Color accent = ThemeManager.AccentMediaColor;
-        Color gridMid = ThemeManager.IsCeren ? Color.FromArgb(95, 236, 72, 153) : Color.FromArgb(90, 148, 163, 184);
-        Color gridDim = ThemeManager.IsCeren ? Color.FromArgb(45, 236, 72, 153) : Color.FromArgb(40, 148, 163, 184);
+        Color gridMid = ThemeManager.IsCeren ? Color.FromArgb(100, 236, 72, 153) : Color.FromArgb(90, 148, 163, 184);
+        Color gridDim = ThemeManager.IsCeren ? Color.FromArgb(40, 236, 72, 153) : Color.FromArgb(36, 148, 163, 184);
 
-        double midY = h / 2.0;
-        DrawCanvasLine(EqCurveCanvas, 0, midY, w, midY, gridMid, 1, dashed: true);
-        DrawCanvasLine(EqCurveCanvas, 0, h * 0.15, w, h * 0.15, gridDim, 1, dashed: false);
-        DrawCanvasLine(EqCurveCanvas, 0, h * 0.85, w, h * 0.85, gridDim, 1, dashed: false);
-
-        double padX = 24;
-        double usableW = w - padX * 2;
-        double padY = 14;
+        double padLeft = 30, padRight = 20, padY = 16;
+        double usableW = w - padLeft - padRight;
         double usableH = h - padY * 2;
+        double midY = padY + usableH / 2.0;
+
+        DrawCanvasLine(EqCurveCanvas, padLeft, midY, w - padRight, midY, gridMid, 1, dashed: true);
+        DrawCanvasLine(EqCurveCanvas, padLeft, padY, w - padRight, padY, gridDim, 1, dashed: false);
+        DrawCanvasLine(EqCurveCanvas, padLeft, padY + usableH, w - padRight, padY + usableH, gridDim, 1, dashed: false);
+
+        AddCanvasLabel(EqCurveCanvas, 2, padY - 6, "+5");
+        AddCanvasLabel(EqCurveCanvas, 4, midY - 6, "0");
+        AddCanvasLabel(EqCurveCanvas, 2, padY + usableH - 7, "-5");
 
         var pts = new Point[10];
         for (int i = 0; i < 10; i++)
         {
-            double x = padX + usableW * i / 9.0;
+            double x = padLeft + usableW * i / 9.0;
+            DrawCanvasLine(EqCurveCanvas, x, padY, x, padY + usableH, gridDim, 1, dashed: false);
             double norm = 1.0 - (_editingEqBands[i] / 10.0);
             double y = padY + usableH * norm;
             pts[i] = new Point(x, y);
         }
 
-        var fillFig = new PathFigure { StartPoint = new Point(pts[0].X, h), IsClosed = true };
+        // Yumuşak gradyan alan dolgusu
+        var fillFig = new PathFigure { StartPoint = new Point(pts[0].X, padY + usableH), IsClosed = true };
         fillFig.Segments.Add(new LineSegment(pts[0], false));
         AddSmoothBezierSegments(fillFig, pts);
-        fillFig.Segments.Add(new LineSegment(new Point(pts[^1].X, h), false));
+        fillFig.Segments.Add(new LineSegment(new Point(pts[^1].X, padY + usableH), false));
 
         EqCurveCanvas.Children.Add(new Path
         {
             Data = new PathGeometry([fillFig]),
             Fill = new LinearGradientBrush(
-                Color.FromArgb(75, accent.R, accent.G, accent.B),
-                Color.FromArgb(6, accent.R, accent.G, accent.B),
+                Color.FromArgb(85, accent.R, accent.G, accent.B),
+                Color.FromArgb(5, accent.R, accent.G, accent.B),
                 90)
         });
 
+        // Yumuşak parlaklık (glow) arka çizgisi
+        var glowFig = new PathFigure { StartPoint = pts[0], IsClosed = false };
+        AddSmoothBezierSegments(glowFig, pts);
+        EqCurveCanvas.Children.Add(new Path
+        {
+            Data = new PathGeometry([glowFig]),
+            Stroke = new SolidColorBrush(Color.FromArgb(65, accent.R, accent.G, accent.B)),
+            StrokeThickness = 7,
+            StrokeLineJoin = PenLineJoin.Round
+        });
+
+        // Keskin ana frekans eğrisi
         var strokeFig = new PathFigure { StartPoint = pts[0], IsClosed = false };
         AddSmoothBezierSegments(strokeFig, pts);
         EqCurveCanvas.Children.Add(new Path
         {
             Data = new PathGeometry([strokeFig]),
             Stroke = new SolidColorBrush(accent),
-            StrokeThickness = 2.5
+            StrokeThickness = 2.8,
+            StrokeLineJoin = PenLineJoin.Round
         });
 
+        // Bant noktaları
         for (int i = 0; i < pts.Length; i++)
         {
             var dot = new Ellipse
             {
-                Width = 8,
-                Height = 8,
+                Width = 9,
+                Height = 9,
                 Fill = FindBrush("SliderThumbFillBrush"),
                 Stroke = new SolidColorBrush(accent),
-                StrokeThickness = 2
+                StrokeThickness = 2.4,
+                ToolTip = $"{BarracudaProtocol.EqBandLabels[i]}: {(_editingEqBands[i] - 5 >= 0 ? "+" : "")}{_editingEqBands[i] - 5}"
             };
-            Canvas.SetLeft(dot, pts[i].X - 4);
-            Canvas.SetTop(dot, pts[i].Y - 4);
+            Canvas.SetLeft(dot, pts[i].X - 4.5);
+            Canvas.SetTop(dot, pts[i].Y - 4.5);
             EqCurveCanvas.Children.Add(dot);
         }
     }
@@ -995,9 +1123,9 @@ public partial class MainWindow : Window
 
         Color accent = ThemeManager.AccentMediaColor;
         Color charge = ThemeManager.ChargingMediaColor;
-        Color gridColor = ThemeManager.IsCeren ? Color.FromArgb(55, 236, 72, 153) : Color.FromArgb(45, 148, 163, 184);
+        Color gridColor = ThemeManager.IsCeren ? Color.FromArgb(50, 236, 72, 153) : Color.FromArgb(42, 148, 163, 184);
 
-        double leftPad = 36, rightPad = 14, topPad = 14, bottomPad = 24;
+        double leftPad = 38, rightPad = 16, topPad = 14, bottomPad = 24;
         double plotW = w - leftPad - rightPad;
         double plotH = h - topPad - bottomPad;
 
@@ -1005,15 +1133,7 @@ public partial class MainWindow : Window
         {
             double y = topPad + plotH * (1.0 - pct / 100.0);
             DrawCanvasLine(HistoryChartCanvas, leftPad, y, leftPad + plotW, y, gridColor, 1, pct is > 0 and < 100);
-            var lbl = new TextBlock
-            {
-                Text = $"{pct}%",
-                FontSize = 9.5,
-                Foreground = FindBrush("TextMutedBrush")
-            };
-            Canvas.SetLeft(lbl, 2);
-            Canvas.SetTop(lbl, y - 7);
-            HistoryChartCanvas.Children.Add(lbl);
+            AddCanvasLabel(HistoryChartCanvas, 2, y - 7, $"{pct}%");
         }
 
         DateTime cutoff = _historyFilterHours > 0 ? DateTime.UtcNow.AddHours(-_historyFilterHours) : DateTime.MinValue;
@@ -1040,66 +1160,79 @@ public partial class MainWindow : Window
         DateTime maxT = pointsData[^1].Timestamp;
         double spanSec = Math.Max(60, (maxT - minT).TotalSeconds);
 
-        var pts = new List<Point>(pointsData.Count);
-        foreach (var item in pointsData)
+        var pts = new Point[pointsData.Count];
+        for (int i = 0; i < pointsData.Count; i++)
         {
             double x = pointsData.Count == 1
                 ? leftPad + plotW / 2.0
-                : leftPad + plotW * ((item.Timestamp - minT).TotalSeconds / spanSec);
-            double y = topPad + plotH * (1.0 - item.BatteryPercent / 100.0);
-            pts.Add(new Point(x, y));
+                : leftPad + plotW * ((pointsData[i].Timestamp - minT).TotalSeconds / spanSec);
+            double y = topPad + plotH * (1.0 - pointsData[i].BatteryPercent / 100.0);
+            pts[i] = new Point(x, y);
         }
 
-        if (pts.Count >= 2)
+        if (pts.Length >= 2)
         {
             var areaFig = new PathFigure { StartPoint = new Point(pts[0].X, topPad + plotH), IsClosed = true };
-            foreach (var p in pts)
-                areaFig.Segments.Add(new LineSegment(p, false));
+            areaFig.Segments.Add(new LineSegment(pts[0], false));
+            AddSmoothBezierSegments(areaFig, pts);
             areaFig.Segments.Add(new LineSegment(new Point(pts[^1].X, topPad + plotH), false));
             HistoryChartCanvas.Children.Add(new Path
             {
                 Data = new PathGeometry([areaFig]),
                 Fill = new LinearGradientBrush(
-                    Color.FromArgb(60, accent.R, accent.G, accent.B),
+                    Color.FromArgb(65, accent.R, accent.G, accent.B),
                     Color.FromArgb(4, accent.R, accent.G, accent.B),
                     90)
             });
 
-            for (int i = 1; i < pts.Count; i++)
+            var curveFig = new PathFigure { StartPoint = pts[0], IsClosed = false };
+            AddSmoothBezierSegments(curveFig, pts);
+            HistoryChartCanvas.Children.Add(new Path
             {
-                Color segColor = pointsData[i].IsCharging ? charge : accent;
-                DrawCanvasLine(HistoryChartCanvas, pts[i - 1].X, pts[i - 1].Y, pts[i].X, pts[i].Y, segColor, 2.2, false);
+                Data = new PathGeometry([curveFig]),
+                Stroke = new SolidColorBrush(accent),
+                StrokeThickness = 2.5,
+                StrokeLineJoin = PenLineJoin.Round
+            });
+
+            // Şarj segmentlerini parlak camgöbeği ile vurgula
+            for (int i = 1; i < pts.Length; i++)
+            {
+                if (pointsData[i].IsCharging)
+                    DrawCanvasLine(HistoryChartCanvas, pts[i - 1].X, pts[i - 1].Y, pts[i].X, pts[i].Y, charge, 2.8, false);
             }
         }
 
-        int step = Math.Max(1, pts.Count / 60);
-        for (int i = 0; i < pts.Count; i += step)
+        int step = Math.Max(1, pts.Length / 50);
+        for (int i = 0; i < pts.Length; i += step)
         {
             Color c = pointsData[i].IsCharging ? charge : accent;
             var dot = new Ellipse
             {
-                Width = 6,
-                Height = 6,
-                Fill = new SolidColorBrush(c),
+                Width = 7,
+                Height = 7,
+                Fill = FindBrush("SliderThumbFillBrush"),
+                Stroke = new SolidColorBrush(c),
+                StrokeThickness = 2,
                 ToolTip = $"{pointsData[i].FormattedTime}\nPil: %{pointsData[i].BatteryPercent} ({pointsData[i].ChargingText})\nOlay: {pointsData[i].EventType}"
             };
-            Canvas.SetLeft(dot, pts[i].X - 3);
-            Canvas.SetTop(dot, pts[i].Y - 3);
+            Canvas.SetLeft(dot, pts[i].X - 3.5);
+            Canvas.SetTop(dot, pts[i].Y - 3.5);
             HistoryChartCanvas.Children.Add(dot);
         }
 
         string fmt = _historyFilterHours == 24 ? "HH:mm" : "dd.MM HH:mm";
-        AddTimeLabel(leftPad, topPad + plotH + 5, minT.ToLocalTime().ToString(fmt));
-        if (pts.Count >= 2)
-            AddTimeLabel(leftPad + plotW - 62, topPad + plotH + 5, maxT.ToLocalTime().ToString(fmt));
+        AddCanvasLabel(HistoryChartCanvas, leftPad, topPad + plotH + 5, minT.ToLocalTime().ToString(fmt));
+        if (pts.Length >= 2)
+            AddCanvasLabel(HistoryChartCanvas, leftPad + plotW - 64, topPad + plotH + 5, maxT.ToLocalTime().ToString(fmt));
     }
 
-    private void AddTimeLabel(double x, double y, string text)
+    private void AddCanvasLabel(Canvas canvas, double x, double y, string text)
     {
         var tb = new TextBlock { Text = text, FontSize = 9.5, Foreground = FindBrush("TextMutedBrush") };
         Canvas.SetLeft(tb, x);
         Canvas.SetTop(tb, y);
-        HistoryChartCanvas.Children.Add(tb);
+        canvas.Children.Add(tb);
     }
 
     private static void DrawCanvasLine(Canvas canvas, double x1, double y1, double x2, double y2, Color color, double thickness, bool dashed)
@@ -1130,17 +1263,37 @@ public partial class MainWindow : Window
         }
     }
 
-    // ==================== KULLANICI ETKİLEŞİMLERİ ====================
+    // ==================== PENCERE VE NAVİGASYON ====================
 
     private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ChangedButton == MouseButton.Left)
-            DragMove();
+        if (e.ChangedButton != MouseButton.Left) return;
+        if (e.ClickCount == 2)
+        {
+            ToggleMaximize();
+            return;
+        }
+        if (WindowState == WindowState.Maximized)
+        {
+            Point pos = e.GetPosition(this);
+            double ratio = ActualWidth > 0 ? pos.X / ActualWidth : 0.5;
+            Point screen = PointToScreen(pos);
+            WindowState = WindowState.Normal;
+            var dpi = VisualTreeHelper.GetDpi(this);
+            Left = (screen.X / dpi.DpiScaleX) - (Width * ratio);
+            Top = Math.Max(0, (screen.Y / dpi.DpiScaleY) - pos.Y);
+        }
+        DragMove();
     }
 
     private void MinimizeButton_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
-
+    private void MaximizeButton_Click(object sender, RoutedEventArgs e) => ToggleMaximize();
     private void CloseButton_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void ToggleMaximize()
+    {
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+    }
 
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
@@ -1161,7 +1314,10 @@ public partial class MainWindow : Window
             return;
         }
 
+        // ShutdownMode="OnExplicitShutdown" olduğundan gerçek kapanışta uygulamayı tamamen sonlandır!
+        _allowRealClose = true;
         CleanupResources();
+        System.Windows.Application.Current.Shutdown();
     }
 
     private void ExitApplication()
@@ -1199,18 +1355,34 @@ public partial class MainWindow : Window
             Dispatcher.BeginInvoke(RedrawEqCurve);
         else if (NavHistory.IsChecked == true)
             Dispatcher.BeginInvoke(RedrawHistoryChart);
+        else if (NavOverview.IsChecked == true)
+            Dispatcher.BeginInvoke(RebuildVisualizerBars);
     }
 
     private void GoToEqTab_Click(object sender, RoutedEventArgs e) => NavEqualizer.IsChecked = true;
     private void GoToSettingsTab_Click(object sender, RoutedEventArgs e) => NavSettings.IsChecked = true;
 
-    private async void RefreshButton_Click(object sender, RoutedEventArgs e)
+    private async void RefreshButton_Click(object sender, RoutedEventArgs e) => await PerformFullRefreshAsync();
+
+    private async System.Threading.Tasks.Task PerformFullRefreshAsync()
     {
-        SetFooterStatus("Kulaklık, ses cihazları ve GitHub güncellemeleri kontrol ediliyor...");
-        _audioService.RebindEndpoints();
-        PopulateAudioDeviceCombos();
-        await _headsetService.RefreshNowAsync(fullSettings: true);
-        _ = CheckForUpdatesAsync(silent: true);
+        if (_isRefreshing) return;
+        _isRefreshing = true;
+        RefreshHeaderBtn.IsEnabled = false;
+        try
+        {
+            SetFooterStatus("Kulaklık, ses cihazları ve GitHub güncellemeleri yenileniyor...");
+            MarkEqDirty(false);
+            _audioService.RebindEndpoints();
+            PopulateAudioDeviceCombos();
+            await _headsetService.RefreshNowAsync(fullSettings: true);
+            _ = CheckForUpdatesAsync(silent: true);
+        }
+        finally
+        {
+            _isRefreshing = false;
+            RefreshHeaderBtn.IsEnabled = true;
+        }
     }
 
     private async void CheckUpdateManual_Click(object sender, RoutedEventArgs e)
@@ -1285,12 +1457,14 @@ public partial class MainWindow : Window
         }
     }
 
+    // ==================== SES VE MİKROFON ====================
+
     private void OutputVolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (_suppressUiEvents || _audioService == null || OutputVolumePercentText == null) return;
         int vol = Math.Clamp((int)Math.Round(e.NewValue), 0, 100);
         OutputVolumePercentText.Text = $"%{vol}";
-        _audioService.SetOutputVolume(vol);
+        _audioService.SetOutputVolume(vol, autoUnmuteIfPositive: vol > 0);
     }
 
     private void InputVolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -1306,19 +1480,41 @@ public partial class MainWindow : Window
     private void OutputMuteButton_Click(object sender, RoutedEventArgs e) => _audioService.ToggleOutputMute();
     private void MicMuteButton_Click(object sender, RoutedEventArgs e) => ToggleMicMuteWithFeedback();
 
+    // ==================== EQ & DONANIM AYARLARI ====================
+
     private async void EqPresetPill_Click(object sender, RoutedEventArgs e)
     {
         if (_suppressUiEvents || sender is not ToggleButton btn) return;
         if (!byte.TryParse(btn.Tag?.ToString(), out byte raw)) return;
-        await ApplyEqPresetWithFeedbackAsync((EqPresetId)raw);
+
+        EqPresetId target = (EqPresetId)raw;
+        // Aktif pill'e tekrar tıklandıysa seçim kalkmasın
+        if (target == _latestHeadsetState.EqPreset)
+        {
+            SyncEqPresetButtons(_latestHeadsetState.EqPreset, true);
+            return;
+        }
+
+        await ApplyEqPresetWithFeedbackAsync(target);
     }
 
     private async System.Threading.Tasks.Task ApplyEqPresetWithFeedbackAsync(EqPresetId preset)
     {
-        SetFooterStatus("EQ profili kulaklığa gönderiliyor...");
-        var (ok, msg) = await _headsetService.ApplyEqPresetAsync(preset);
-        SetFooterStatus(msg);
-        if (!ok) ApplyHeadsetToUi(_headsetService.CurrentState);
+        if (_isWritingHardware) return;
+        _isWritingHardware = true;
+        SyncEqPresetButtons(preset, enabled: false);
+        try
+        {
+            SetFooterStatus("EQ profili kulaklığa gönderiliyor...");
+            var (ok, msg) = await _headsetService.ApplyEqPresetAsync(preset);
+            SetFooterStatus(msg);
+            if (!ok) ApplyHeadsetToUi(_headsetService.CurrentState);
+        }
+        finally
+        {
+            _isWritingHardware = false;
+            ApplyHeadsetToUi(_headsetService.CurrentState);
+        }
     }
 
     private void ResetEqFlat_Click(object sender, RoutedEventArgs e)
@@ -1332,15 +1528,28 @@ public partial class MainWindow : Window
             _eqValueLabels[i].Foreground = FindBrush("TextSecondaryBrush");
         }
         _suppressUiEvents = false;
+        MarkEqDirty(true);
         RedrawEqCurve();
-        SetFooterStatus("Özel EQ bantları düzleştirildi (Kulaklığa göndermek için 'Kulaklığa Uygula'ya basın).");
+        SetFooterStatus("EQ bantları düzleştirildi — kulaklığa göndermek için 'Kulaklığa Uygula'ya tıklayın.");
     }
 
     private async void ApplyCustomEq_Click(object sender, RoutedEventArgs e)
     {
-        SetFooterStatus("10-bant özel EQ kulaklığa yazılıyor...");
-        var (ok, msg) = await _headsetService.ApplyCustomEqAsync((int[])_editingEqBands.Clone(), switchToCustomPreset: true);
-        SetFooterStatus(msg);
+        if (_isWritingHardware) return;
+        _isWritingHardware = true;
+        ApplyEqButton.IsEnabled = false;
+        try
+        {
+            SetFooterStatus("10-bant özel EQ kulaklığa yazılıyor...");
+            var (ok, msg) = await _headsetService.ApplyCustomEqAsync((int[])_editingEqBands.Clone(), switchToCustomPreset: true);
+            if (ok) MarkEqDirty(false);
+            SetFooterStatus(msg);
+        }
+        finally
+        {
+            _isWritingHardware = false;
+            ApplyHeadsetToUi(_headsetService.CurrentState);
+        }
     }
 
     private void CustomProfilesCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1360,8 +1569,9 @@ public partial class MainWindow : Window
         }
         _suppressUiEvents = false;
         NewProfileNameBox.Text = profile.Name;
+        MarkEqDirty(true);
         RedrawEqCurve();
-        SetFooterStatus($"'{profile.Name}' profili yüklendi. Kulaklığa göndermek için 'Kulaklığa Uygula'ya tıklayın.");
+        SetFooterStatus($"'{profile.Name}' yüklendi — kulaklığa göndermek için 'Kulaklığa Uygula'ya tıklayın.");
     }
 
     private void SaveCustomProfile_Click(object sender, RoutedEventArgs e)
@@ -1369,7 +1579,8 @@ public partial class MainWindow : Window
         string name = NewProfileNameBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(name))
         {
-            SetFooterStatus("Lütfen özel EQ profili için bir ad girin.");
+            NewProfileNameBox.Focus();
+            SetFooterStatus("Lütfen özel EQ profili için bir ad yazın.");
             return;
         }
 
@@ -1392,16 +1603,22 @@ public partial class MainWindow : Window
 
         _storage.SaveEqProfiles(_customProfiles);
         RefreshCustomProfilesCombo();
+        _suppressUiEvents = true;
         CustomProfilesCombo.SelectedItem = _customProfiles.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        _suppressUiEvents = false;
         SetFooterStatus($"Özel EQ profili kaydedildi: {name}");
     }
 
     private void DeleteCustomProfile_Click(object sender, RoutedEventArgs e)
     {
-        if (CustomProfilesCombo.SelectedItem is not CustomEqProfile selected) return;
+        if (CustomProfilesCombo.SelectedItem is not CustomEqProfile selected)
+        {
+            SetFooterStatus("Silmek için önce listeden kayıtlı bir profil seçin.");
+            return;
+        }
         if (selected.IsBuiltIn)
         {
-            SetFooterStatus("Yerleşik örnek profiller silinemez, ancak üzerine yeni adla kaydedebilirsiniz.");
+            SetFooterStatus("Yerleşik örnek profiller silinemez; yeni bir adla kendi profilinizi kaydedebilirsiniz.");
             return;
         }
 
@@ -1417,28 +1634,45 @@ public partial class MainWindow : Window
         if (_suppressUiEvents || sender is not ToggleButton btn) return;
         if (!int.TryParse(btn.Tag?.ToString(), out int minutes)) return;
 
-        SetFooterStatus("Otomatik kapanma süresi kulaklığa gönderiliyor...");
-        var (ok, msg) = await _headsetService.ApplyStandbyMinutesAsync(minutes);
-        SetFooterStatus(msg);
-        if (!ok) ApplyHeadsetToUi(_headsetService.CurrentState);
-    }
+        if (minutes == _latestHeadsetState.StandbyMinutes)
+        {
+            SyncStandbyButtons(_latestHeadsetState.StandbyMinutes, true);
+            return;
+        }
 
-    private async void GamingModeCheck_Click(object sender, RoutedEventArgs e)
-    {
-        if (_suppressUiEvents) return;
-        bool next = DashGamingModeCheck.IsChecked == true;
-        var (ok, msg) = await _headsetService.ApplyGamingModeAsync(next);
-        SetFooterStatus(msg);
-        if (!ok) ApplyHeadsetToUi(_headsetService.CurrentState);
+        if (_isWritingHardware) return;
+        _isWritingHardware = true;
+        SyncStandbyButtons(minutes, enabled: false);
+        try
+        {
+            SetFooterStatus("Otomatik kapanma süresi kulaklığa gönderiliyor...");
+            var (ok, msg) = await _headsetService.ApplyStandbyMinutesAsync(minutes);
+            SetFooterStatus(msg);
+        }
+        finally
+        {
+            _isWritingHardware = false;
+            ApplyHeadsetToUi(_headsetService.CurrentState);
+        }
     }
 
     private async void DndCheck_Click(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents) return;
+        if (_suppressUiEvents || _isWritingHardware) return;
         bool next = DashDndCheck.IsChecked == true;
-        var (ok, msg) = await _headsetService.ApplyDoNotDisturbAsync(next);
-        SetFooterStatus(msg);
-        if (!ok) ApplyHeadsetToUi(_headsetService.CurrentState);
+        _isWritingHardware = true;
+        DashDndCheck.IsEnabled = false;
+        try
+        {
+            SetFooterStatus("Rahatsız Etme ayarı kulaklığa gönderiliyor...");
+            var (ok, msg) = await _headsetService.ApplyDoNotDisturbAsync(next);
+            SetFooterStatus(msg);
+        }
+        finally
+        {
+            _isWritingHardware = false;
+            ApplyHeadsetToUi(_headsetService.CurrentState);
+        }
     }
 
     // ==================== PİL GEÇMİŞİ OLAYLARI ====================
@@ -1574,6 +1808,7 @@ public partial class MainWindow : Window
 
         _storage.SaveSettings(_settings);
         _audioService.SetPreferredDevices(_settings.PreferredOutputDeviceId, _settings.PreferredInputDeviceId);
+        SyncPhysicalMicMonitorContext();
         SetFooterStatus("Ses cihazı seçimi güncellendi.");
     }
 
@@ -1581,6 +1816,7 @@ public partial class MainWindow : Window
     {
         _audioService.RebindEndpoints();
         PopulateAudioDeviceCombos();
+        SyncPhysicalMicMonitorContext();
         SetFooterStatus("Windows ses cihazları yenilendi.");
     }
 

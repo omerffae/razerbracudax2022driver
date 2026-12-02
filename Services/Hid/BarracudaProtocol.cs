@@ -442,15 +442,19 @@ public static class BarracudaProtocol
         {
             byte[]? batBytes = GetCustomerData(session, assembler, reportId, CmdBattery, ct);
             byte[]? cableBytes = GetCustomerData(session, assembler, reportId, CmdCable, ct);
-            int? mv = ReadBatteryVoltage(session, assembler, reportId, ct);
+            int? mv = null;
 
             int percent;
             if (batBytes is { Length: >= 1 } && batBytes[0] <= 100)
+            {
                 percent = batBytes[0];
-            else if (mv.HasValue)
-                percent = VoltageToPercent(mv.Value);
+            }
             else
-                return null;
+            {
+                mv = ReadBatteryVoltage(session, assembler, reportId, ct);
+                if (!mv.HasValue) return null;
+                percent = VoltageToPercent(mv.Value);
+            }
 
             bool charging = cableBytes is { Length: >= 1 } && cableBytes[0] == 0x01;
             return new BatteryQuickReading(

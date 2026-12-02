@@ -18,10 +18,12 @@ if ($SelfContained) {
     dotnet publish RazerBarracudaXDriver.csproj -c Release -r win-x64 --self-contained true `
         -p:Version=$appVersion -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
         -p:DebugType=none -p:DebugSymbols=false -o .\publish\standalone
+    if ($LASTEXITCODE -ne 0) { throw "dotnet publish basarisiz oldu (ExitCode=$LASTEXITCODE)" }
     Write-Host "==> Tek dosya (.NET dahili) hazir: .\publish\standalone\RazerBarracudaXDriver.exe" -ForegroundColor Cyan
 }
 else {
     dotnet build RazerBarracudaXDriver.csproj -c Release -p:Version=$appVersion
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build basarisiz oldu (ExitCode=$LASTEXITCODE)" }
 
     # Uygulama aciksa (veya sistem tepsisindeyse) dosya kilidini acmak icin kapat
     $running = @(Get-Process -Name "RazerBarracudaXDriver" -ErrorAction SilentlyContinue)

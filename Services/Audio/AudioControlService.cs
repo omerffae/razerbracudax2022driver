@@ -159,7 +159,7 @@ public sealed class AudioControlService : IDisposable
         }
     }
 
-    public void SetOutputVolume(int percent)
+    public void SetOutputVolume(int percent, bool autoUnmuteIfPositive = true)
     {
         percent = Math.Clamp(percent, 0, 100);
         lock (_lock)
@@ -169,6 +169,11 @@ public sealed class AudioControlService : IDisposable
             {
                 Guid ctx = EventContextGuid;
                 _outputVolume.SetMasterVolumeLevelScalar(percent / 100f, ref ctx);
+                if (autoUnmuteIfPositive && percent > 0 &&
+                    _outputVolume.GetMute(out bool muted) == 0 && muted)
+                {
+                    _outputVolume.SetMute(false, ref ctx);
+                }
             }
             catch { }
         }
@@ -179,7 +184,7 @@ public sealed class AudioControlService : IDisposable
     {
         AudioDeviceSnapshot snap = GetSnapshot();
         if (!snap.OutputAvailable) return;
-        SetOutputVolume(snap.OutputVolumePercent + deltaPercent);
+        SetOutputVolume(snap.OutputVolumePercent + deltaPercent, autoUnmuteIfPositive: deltaPercent > 0);
     }
 
     public bool ToggleOutputMute()

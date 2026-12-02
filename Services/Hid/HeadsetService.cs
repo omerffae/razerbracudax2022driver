@@ -411,7 +411,7 @@ public sealed class HeadsetService : IDisposable
                 using var listener = new HidDeviceSession(info, readOnly: true);
                 while (!ct.IsCancellationRequested)
                 {
-                    byte[]? report = listener.Read(600, ct);
+                    byte[]? report = listener.Read(5000, ct);
                     if (report == null) continue;
 
                     byte[] chunk = BarracudaProtocol.ExtractChunk(report, reportId);

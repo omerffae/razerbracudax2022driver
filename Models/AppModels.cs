@@ -135,6 +135,7 @@ public sealed class AudioDeviceSnapshot
     public string OutputDeviceId { get; set; } = string.Empty;
     public int OutputVolumePercent { get; set; }
     public bool OutputMuted { get; set; }
+    public double LiveOutputLevel { get; set; }
     public bool IsBarracudaOutput { get; set; }
 
     public bool InputAvailable { get; set; }

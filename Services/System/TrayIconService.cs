@@ -9,8 +9,8 @@ using RazerBarracudaXDriver.Models;
 namespace RazerBarracudaXDriver.Services.Platform;
 
 /// <summary>
-/// Sağ alt sistem tepsisinde canlı pil yüzdesi gösteren dinamik ikon, zengin sağ tık menüsü
-/// ve pil uyarı masaüstü bildirimlerini (toast/balloon) yönetir.
+/// Sağ alt sistem tepsisinde canlı pil yüzdesi gösteren dinamik ikon, temaya uyumlu (Razer Koyu / Ceren Pembe)
+/// sağ tık menüsü ve pil uyarı masaüstü bildirimlerini yönetir.
 /// </summary>
 public sealed class TrayIconService : IDisposable
 {
@@ -18,6 +18,7 @@ public sealed class TrayIconService : IDisposable
     private static extern bool DestroyIcon(IntPtr hIcon);
 
     private readonly NotifyIcon _notifyIcon;
+    private readonly ContextMenuStrip _menu;
     private readonly ToolStripMenuItem _headerItem;
     private readonly ToolStripMenuItem _eqMenu;
     private readonly ToolStripMenuItem _eqFlatItem;
@@ -45,12 +46,7 @@ public sealed class TrayIconService : IDisposable
 
     public TrayIconService()
     {
-        var menu = new ContextMenuStrip
-        {
-            BackColor = Color.FromArgb(22, 26, 32),
-            ForeColor = Color.FromArgb(238, 242, 246),
-            ShowImageMargin = false
-        };
+        _menu = new ContextMenuStrip { ShowImageMargin = true };
 
         _headerItem = new ToolStripMenuItem("Razer Barracuda X • Bağlanıyor...")
         {
@@ -81,21 +77,23 @@ public sealed class TrayIconService : IDisposable
         var exitItem = new ToolStripMenuItem("Çıkış");
         exitItem.Click += (_, _) => ExitRequested?.Invoke();
 
-        menu.Items.Add(_headerItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(openItem);
-        menu.Items.Add(_eqMenu);
-        menu.Items.Add(_outputMuteItem);
-        menu.Items.Add(_micMuteItem);
-        menu.Items.Add(refreshItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(exitItem);
+        _menu.Items.Add(_headerItem);
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(openItem);
+        _menu.Items.Add(_eqMenu);
+        _menu.Items.Add(_outputMuteItem);
+        _menu.Items.Add(_micMuteItem);
+        _menu.Items.Add(refreshItem);
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(exitItem);
+
+        ApplyMenuTheme(ceren: false);
 
         _notifyIcon = new NotifyIcon
         {
             Visible = true,
             Text = "Razer Barracuda X (2022) Driver",
-            ContextMenuStrip = menu
+            ContextMenuStrip = _menu
         };
 
         _notifyIcon.MouseClick += (_, e) =>
@@ -103,7 +101,6 @@ public sealed class TrayIconService : IDisposable
             if (e.Button == MouseButtons.Left)
                 ShowWindowRequested?.Invoke();
         };
-        _notifyIcon.DoubleClick += (_, _) => ShowWindowRequested?.Invoke();
 
         ApplyTrayIcon(null, false, ConnectionStatus.DongleNotFound, 20);
     }
@@ -115,6 +112,25 @@ public sealed class TrayIconService : IDisposable
         return item;
     }
 
+    private void ApplyMenuTheme(bool ceren)
+    {
+        Color bg = ceren ? Color.FromArgb(255, 247, 250) : Color.FromArgb(20, 24, 31);
+        Color fg = ceren ? Color.FromArgb(59, 24, 44) : Color.FromArgb(238, 242, 246);
+        Color hover = ceren ? Color.FromArgb(252, 222, 236) : Color.FromArgb(35, 44, 56);
+        Color border = ceren ? Color.FromArgb(243, 196, 215) : Color.FromArgb(42, 52, 66);
+
+        _menu.Renderer = new ToolStripProfessionalRenderer(new ThemedMenuColorTable(bg, hover, border));
+        _menu.BackColor = bg;
+        _menu.ForeColor = fg;
+        _eqMenu.DropDown.BackColor = bg;
+        _eqMenu.DropDown.ForeColor = fg;
+        foreach (ToolStripItem item in _eqMenu.DropDownItems)
+        {
+            item.BackColor = bg;
+            item.ForeColor = fg;
+        }
+    }
+
     public void UpdateState(HeadsetState state, AudioDeviceSnapshot audio, AppSettings settings)
     {
         if (_disposed) return;
@@ -123,11 +139,7 @@ public sealed class TrayIconService : IDisposable
         if (_isCerenTheme != ceren)
         {
             _isCerenTheme = ceren;
-            if (_notifyIcon.ContextMenuStrip != null)
-            {
-                _notifyIcon.ContextMenuStrip.BackColor = ceren ? Color.FromArgb(255, 247, 250) : Color.FromArgb(22, 26, 32);
-                _notifyIcon.ContextMenuStrip.ForeColor = ceren ? Color.FromArgb(59, 24, 44) : Color.FromArgb(238, 242, 246);
-            }
+            ApplyMenuTheme(ceren);
         }
 
         bool isOnline = state.ConnectionStatus is ConnectionStatus.Connected or ConnectionStatus.Charging;
@@ -184,7 +196,6 @@ public sealed class TrayIconService : IDisposable
 
         int pct = state.BatteryPercent.Value;
 
-        // Düşük pil uyarısı (histerezis ile tekrar spam'i önler)
         if (settings.LowBatteryNotificationsEnabled && !state.IsCharging && pct <= settings.LowBatteryThreshold)
         {
             if (!_lowBatteryNotified)
@@ -202,7 +213,6 @@ public sealed class TrayIconService : IDisposable
             _lowBatteryNotified = false;
         }
 
-        // Tam şarj bildirimi
         if (settings.FullChargeNotificationEnabled && state.IsCharging && pct >= 100)
         {
             if (!_fullChargeNotified)
@@ -231,9 +241,10 @@ public sealed class TrayIconService : IDisposable
             g.Clear(Color.Transparent);
 
             Color healthyAccent = _isCerenTheme ? Color.FromArgb(236, 72, 153) : Color.FromArgb(68, 214, 44);
+            Color chargingAccent = _isCerenTheme ? Color.FromArgb(2, 132, 199) : Color.FromArgb(56, 189, 248);
             Color accent = status switch
             {
-                ConnectionStatus.Charging => _isCerenTheme ? Color.FromArgb(2, 132, 199) : Color.FromArgb(56, 189, 248),
+                ConnectionStatus.Charging => chargingAccent,
                 ConnectionStatus.Connected when batteryPercent.HasValue && batteryPercent.Value <= lowThreshold => Color.FromArgb(239, 68, 68),
                 ConnectionStatus.Connected when batteryPercent.HasValue && batteryPercent.Value <= Math.Max(35, lowThreshold + 15) => Color.FromArgb(245, 158, 11),
                 ConnectionStatus.Connected => healthyAccent,
@@ -241,13 +252,12 @@ public sealed class TrayIconService : IDisposable
                 _ => Color.FromArgb(140, 130, 145)
             };
 
-            Color bgColor = _isCerenTheme ? Color.FromArgb(248, 255, 245, 250) : Color.FromArgb(235, 15, 18, 23);
+            Color bgColor = _isCerenTheme ? Color.FromArgb(248, 255, 245, 250) : Color.FromArgb(238, 15, 18, 23);
             Color trackColor = _isCerenTheme ? Color.FromArgb(95, 236, 72, 153) : Color.FromArgb(55, 255, 255, 255);
             Color fgTextColor = isCharging
                 ? (_isCerenTheme ? Color.FromArgb(2, 132, 199) : Color.FromArgb(125, 211, 252))
                 : (_isCerenTheme ? Color.FromArgb(59, 24, 44) : Color.White);
 
-            // Arka plan yuvarlatılmış kare
             using (var bgBrush = new SolidBrush(bgColor))
             using (var borderPen = new Pen(accent, 2.2f))
             using (var path = CreateRoundedRect(new RectangleF(1.5f, 1.5f, size - 3f, size - 3f), 7f))
@@ -256,7 +266,6 @@ public sealed class TrayIconService : IDisposable
                 g.DrawPath(borderPen, path);
             }
 
-            // Alt kısımda ince pil doluluk çubuğu
             if (batteryPercent.HasValue)
             {
                 float barMaxW = size - 10f;
@@ -267,7 +276,6 @@ public sealed class TrayIconService : IDisposable
                 g.FillRectangle(fillBrush, 5f, size - 6.5f, barW, 2.5f);
             }
 
-            // Pil yüzdesi metni
             string label = batteryPercent.HasValue
                 ? (batteryPercent.Value >= 100 ? "100" : batteryPercent.Value.ToString())
                 : (status == ConnectionStatus.Sleeping ? "Zz" : "--");
@@ -283,10 +291,9 @@ public sealed class TrayIconService : IDisposable
 
             g.DrawString(label, font, textBrush, new RectangleF(0, 1, size, size - 6), sf);
 
-            // Şarj oluyor nokta göstergesi (sağ üst)
             if (isCharging)
             {
-                using var boltBrush = new SolidBrush(Color.FromArgb(56, 189, 248));
+                using var boltBrush = new SolidBrush(chargingAccent);
                 g.FillEllipse(boltBrush, size - 9, 4, 5, 5);
             }
         }
@@ -301,9 +308,7 @@ public sealed class TrayIconService : IDisposable
             _currentIcon = null;
         }
         if (_currentIconHandle != IntPtr.Zero)
-        {
             DestroyIcon(_currentIconHandle);
-        }
 
         _currentIcon = newIcon;
         _currentIconHandle = newHandle;
@@ -327,11 +332,29 @@ public sealed class TrayIconService : IDisposable
         _disposed = true;
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
+        _menu.Dispose();
         _currentIcon?.Dispose();
         if (_currentIconHandle != IntPtr.Zero)
         {
             DestroyIcon(_currentIconHandle);
             _currentIconHandle = IntPtr.Zero;
         }
+    }
+
+    private sealed class ThemedMenuColorTable(Color bg, Color hover, Color border) : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground => bg;
+        public override Color ImageMarginGradientBegin => bg;
+        public override Color ImageMarginGradientMiddle => bg;
+        public override Color ImageMarginGradientEnd => bg;
+        public override Color MenuBorder => border;
+        public override Color MenuItemBorder => hover;
+        public override Color MenuItemSelected => hover;
+        public override Color MenuItemSelectedGradientBegin => hover;
+        public override Color MenuItemSelectedGradientEnd => hover;
+        public override Color SeparatorDark => border;
+        public override Color SeparatorLight => bg;
+        public override Color CheckBackground => hover;
+        public override Color CheckSelectedBackground => hover;
     }
 }
