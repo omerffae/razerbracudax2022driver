@@ -1,8 +1,3 @@
-bin/
-obj/
-publish/
-.vs/
-*.user
-*.pdb
+/target/
 probe_result.txt
-NuGet.Config
+update_check.txt

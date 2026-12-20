@@ -1,4 +1,4 @@
 {
-  "version": "1.1.6",
-  "notes": "Kulaklık tıp-tıp/çıtırtı sesi tamamen kaldırıldı (%100 pasif WASAPI ses izleme), tüm butonlar ve donanım kontrolleri düzeltildi, modern canlı ses çizgileri ve ferah arayüz yenilendi."
+  "version": "1.2.0",
+  "notes": "Uygulama baştan sona Rust ile yeniden yazıldı: daha hızlı, tek dosya .exe, modern arayüz ve tüm özellikler. Eski C#/.NET dosyaları güncellemede otomatik silinir."
 }
