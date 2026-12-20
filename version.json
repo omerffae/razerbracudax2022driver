@@ -1,4 +1,4 @@
 {
-  "version": "1.2.0",
-  "notes": "Uygulama baştan sona Rust ile yeniden yazıldı: daha hızlı, tek dosya .exe, modern arayüz ve tüm özellikler. Eski C#/.NET dosyaları güncellemede otomatik silinir."
+  "version": "1.2.1",
+  "notes": "Tepsi ve global kısayol düzeltmeleri: uygulama tepsiye gizliyken de kısayollar çalışır ve tepsi ikonuna tıklayınca pencere geri gelir. Kullanılmayan kodlar temizlendi."
 }
