@@ -68,26 +68,35 @@ fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb(((hex >> 16) & 0xFF) as u8, ((hex >> 8) & 0xFF) as u8, (hex & 0xFF) as u8)
 }
 
+fn fade(color: Color32, t: f32) -> Color32 {
+    let a = (color.a() as f32 * t.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
 impl Palette {
     fn razer() -> Self {
         Self {
             bg_primary: rgb(0x0A0D12),
-            bg_sidebar: rgb(0x0E1218),
-            bg_card: rgb(0x131820),
-            bg_card_inner: rgb(0x0E131A),
-            bg_canvas: rgb(0x0B0F15),
-            bg_footer: rgb(0x0C1016),
-            bg_input: rgb(0x0E131A),
-            bg_btn_secondary: rgb(0x1A212C),
-            bg_btn_hover: rgb(0x242E3D),
-            bg_nav_hover: rgb(0x171E29),
-            bg_track: rgb(0x202936),
-            bg_ring_inner: rgb(0x0E131A),
-            border_subtle: rgb(0x1F2835),
+            bg_sidebar: rgb(0x0E1219),
+            bg_card: rgb(0x151B24),
+            bg_card_inner: rgb(0x10161E),
+            bg_canvas: rgb(0x0B0E14),
+            bg_footer: rgb(0x0C1017),
+            bg_input: rgb(0x10161E),
+            bg_btn_secondary: rgb(0x1B2330),
+            bg_btn_hover: rgb(0x273347),
+            bg_nav_hover: rgb(0x18202B),
+            bg_track: rgb(0x222C3A),
+            bg_ring_inner: rgb(0x10161E),
+            border_subtle: rgb(0x18202B),
             border_control: rgb(0x2A3546),
-            border_inner: rgb(0x1C2430),
+            border_inner: rgb(0x161D27),
             accent: rgb(0x44D62C),
-            nav_active_bg: rgb(0x1A44D62C),
+            nav_active_bg: Color32::from_rgba_unmultiplied(0x44, 0xD6, 0x2C, 34),
             primary_btn_text: rgb(0x061104),
             slider_thumb_fill: rgb(0xF8FAFC),
             text_primary: rgb(0xF1F5F9),
@@ -96,30 +105,30 @@ impl Palette {
             cyan: rgb(0x38BDF8),
             amber: rgb(0xF59E0B),
             danger: rgb(0xEF4444),
-            danger_soft: rgb(0x24EF4444),
+            danger_soft: Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 44),
             ceren: false,
         }
     }
 
     fn ceren() -> Self {
         Self {
-            bg_primary: rgb(0xFFF8FB),
-            bg_sidebar: rgb(0xFDECF3),
+            bg_primary: rgb(0xFFF8FC),
+            bg_sidebar: rgb(0xFDF0F6),
             bg_card: rgb(0xFFFFFF),
-            bg_card_inner: rgb(0xFFF3F8),
+            bg_card_inner: rgb(0xFFF6FA),
             bg_canvas: rgb(0xFFFBFD),
-            bg_footer: rgb(0xFCE9F2),
-            bg_input: rgb(0xFFFFFF),
-            bg_btn_secondary: rgb(0xFFF0F6),
-            bg_btn_hover: rgb(0xFCD7E7),
-            bg_nav_hover: rgb(0xFADCE9),
-            bg_track: rgb(0xF6D2E2),
+            bg_footer: rgb(0xFDF0F6),
+            bg_input: rgb(0xFFF9FC),
+            bg_btn_secondary: rgb(0xFFF2F8),
+            bg_btn_hover: rgb(0xFCE0ED),
+            bg_nav_hover: rgb(0xFBE3EF),
+            bg_track: rgb(0xF9DDE9),
             bg_ring_inner: rgb(0xFFF9FC),
-            border_subtle: rgb(0xF4C8DA),
-            border_control: rgb(0xEFAAC8),
-            border_inner: rgb(0xF6D3E2),
+            border_subtle: rgb(0xF7DCE8),
+            border_control: rgb(0xF0BBD3),
+            border_inner: rgb(0xF8DCE8),
             accent: rgb(0xEC4899),
-            nav_active_bg: rgb(0x22EC4899),
+            nav_active_bg: Color32::from_rgba_unmultiplied(0xEC, 0x48, 0x99, 32),
             primary_btn_text: rgb(0xFFFFFF),
             slider_thumb_fill: rgb(0xFFFFFF),
             text_primary: rgb(0x3B182C),
@@ -128,7 +137,7 @@ impl Palette {
             cyan: rgb(0x0284C7),
             amber: rgb(0xD97706),
             danger: rgb(0xE11D48),
-            danger_soft: rgb(0x20E11D48),
+            danger_soft: Color32::from_rgba_unmultiplied(0xE1, 0x1D, 0x48, 40),
             ceren: true,
         }
     }
@@ -165,6 +174,7 @@ struct App {
     mic_smoothed: [f64; 24],
 
     tab: Tab,
+    tab_anim: f32,
     editing_bands: [i32; 10],
     eq_dirty: bool,
 
@@ -308,6 +318,7 @@ impl App {
             output_smoothed: [0.0; 28],
             mic_smoothed: [0.0; 24],
             tab: Tab::Overview,
+            tab_anim: 1.0,
             editing_bands: [5; 10],
             eq_dirty: false,
             footer: "Hazır.".into(),
@@ -335,6 +346,14 @@ impl App {
 
     fn pal(&self) -> Palette {
         Palette::for_name(&self.settings.theme_name)
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        if self.tab != tab {
+            self.cancel_hotkey_recording();
+            self.tab = tab;
+            self.tab_anim = 0.0;
+        }
     }
 
     fn online(&self) -> bool {
@@ -985,47 +1004,26 @@ impl App {
                             self.update.as_ref().map(|u| u.latest.clone()).unwrap_or_default()
                         )
                     };
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(12.0)
-                            .strong()
-                            .color(pal.primary_btn_text),
-                    )
-                    .fill(pal.accent)
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(10.0_f32))
-                    .min_size(Vec2::new(0.0, 32.0));
-                    if ui.add_enabled(!self.update_busy, btn).clicked() {
+                    if anim_button_sized(ui, &pal, &label, BtnStyle::Primary, !self.update_busy, 12.0, 32.0, 16.0).clicked()
+                        && !self.update_busy
+                    {
                         self.start_update();
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                 }
 
                 // Theme quick toggle
                 let theme_label = if pal.ceren { "Razer Koyu" } else { "Ceren Teması" };
-                let theme_btn = egui::Button::new(
-                    RichText::new(theme_label).size(12.0).color(pal.text_primary),
-                )
-                .fill(pal.bg_btn_secondary)
-                .stroke(Stroke::new(1.0_f32, pal.border_control))
-                .rounding(Rounding::same(10.0_f32))
-                .min_size(Vec2::new(0.0, 32.0));
-                if ui.add(theme_btn).clicked() {
+                if anim_button_sized(ui, &pal, theme_label, BtnStyle::Secondary, true, 12.0, 32.0, 14.0).clicked() {
                     let next = if pal.ceren { "RazerDark" } else { "Ceren" };
                     self.apply_theme(&ctx, next);
                 }
-                ui.add_space(4.0);
+                ui.add_space(2.0);
 
-                let refresh_btn =
-                    egui::Button::new(RichText::new("Yenile").size(12.0).color(pal.text_primary))
-                        .fill(pal.bg_btn_secondary)
-                        .stroke(Stroke::new(1.0_f32, pal.border_control))
-                        .rounding(Rounding::same(10.0_f32))
-                        .min_size(Vec2::new(0.0, 32.0));
-                if ui.add(refresh_btn).clicked() {
+                if anim_button_sized(ui, &pal, "Yenile", BtnStyle::Secondary, true, 12.0, 32.0, 14.0).clicked() {
                     self.refresh_all();
                 }
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
                 // Connection pill
                 let (pill_text, pill_color, _) = self.status_texts();
@@ -1034,18 +1032,17 @@ impl App {
                     FontId::proportional(12.0),
                     pal.text_primary,
                 );
-                let pill_size = Vec2::new(galley.size().x + 46.0, 30.0);
+                let pill_size = Vec2::new(galley.size().x + 48.0, 32.0);
                 let (rect, _) = ui.allocate_exact_size(pill_size, Sense::hover());
                 let p = ui.painter();
-                p.rect_filled(rect, Rounding::same(15.0_f32), pal.bg_card);
-                p.rect_stroke(
-                    rect,
-                    Rounding::same(15.0_f32),
-                    Stroke::new(1.0_f32, pal.border_subtle),
-                );
-                p.circle_filled(Pos2::new(rect.left() + 15.0, rect.center().y), 4.5, pill_color);
+                p.rect_filled(rect, Rounding::same(16.0_f32), fade(pill_color, 0.12));
+                let dot_pos = Pos2::new(rect.left() + 16.0, rect.center().y);
+                if self.online() {
+                    p.circle_filled(dot_pos, 7.5, fade(pill_color, 0.18));
+                }
+                p.circle_filled(dot_pos, 4.0, pill_color);
                 p.text(
-                    Pos2::new(rect.left() + 27.0, rect.center().y),
+                    Pos2::new(rect.left() + 28.0, rect.center().y),
                     Align2::LEFT_CENTER,
                     pill_text,
                     FontId::proportional(12.0),
@@ -1073,10 +1070,7 @@ impl App {
         ];
         for (tab, label, icon) in tabs {
             if nav_item(ui, &pal, self.tab == tab, label, icon).clicked() {
-                if self.tab != tab {
-                    self.cancel_hotkey_recording();
-                    self.tab = tab;
-                }
+                self.switch_tab(tab);
             }
             ui.add_space(4.0);
         }
@@ -1086,14 +1080,13 @@ impl App {
         if avail > 124.0 {
             ui.add_space(avail - 118.0);
         }
-        let card_w = (ui.available_width() - 8.0).max(120.0);
+        let card_w = (ui.available_width() - 4.0).max(120.0);
         egui::Frame::none()
             .fill(pal.bg_card)
-            .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-            .rounding(Rounding::same(14.0_f32))
-            .inner_margin(Margin::same(14.0))
+            .rounding(Rounding::same(18.0_f32))
+            .inner_margin(Margin::same(16.0))
             .show(ui, |ui| {
-                ui.set_width(card_w - 28.0);
+                ui.set_width(card_w - 32.0);
                 let online = self.online();
                 let has = online && self.headset.battery_percent.is_some();
                 let pct = self.headset.battery_percent.unwrap_or(0);
@@ -1130,10 +1123,15 @@ impl App {
                 // Battery bar
                 let (rect, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
+                let shown_pct = ui.ctx().animate_value_with_time(
+                    ui.id().with("sidebar_batt"),
+                    if has { pct.clamp(0, 100) as f32 } else { 0.0 },
+                    0.45,
+                );
                 let p = ui.painter();
                 p.rect_filled(rect, Rounding::same(4.0_f32), pal.bg_track);
                 if has {
-                    let w = (rect.width() * pct.clamp(0, 100) as f32 / 100.0).max(6.0);
+                    let w = (rect.width() * shown_pct / 100.0).max(6.0);
                     let fill = Rect::from_min_size(rect.min, Vec2::new(w, rect.height()));
                     p.rect_filled(fill, Rounding::same(4.0_f32), self.battery_color(&pal));
                 }
@@ -1415,7 +1413,7 @@ impl App {
                 );
                 ui.add_space(8.0);
                 if secondary_btn(ui, &pal, "Ekolayzeri Aç", true).clicked() {
-                    self.tab = Tab::Equalizer;
+                    self.switch_tab(Tab::Equalizer);
                 }
             });
 
@@ -1749,7 +1747,8 @@ impl App {
             // Left column
             card(&mut cols[0], &pal, "GÖRÜNÜM", |ui| {
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 10.0) / 2.0;
+                    let spacing = ui.spacing().item_spacing.x;
+                    let w = ((ui.available_width() - spacing) / 2.0).max(80.0);
                     for (name, title, subtitle, colors) in [
                         (
                             "RazerDark",
@@ -1773,7 +1772,6 @@ impl App {
                         if clicked && !selected {
                             self.apply_theme(&ctx, name);
                         }
-                        ui.add_space(6.0);
                     }
                 });
             });
@@ -2147,6 +2145,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events(ctx);
         self.animate_visualizers();
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        self.tab_anim = (self.tab_anim + dt / 0.24).min(1.0);
 
         // Theme may have changed by settings file or tray.
         let pal = self.pal();
@@ -2171,17 +2171,16 @@ impl eframe::App for App {
         }
 
         egui::TopBottomPanel::top("titlebar")
-            .exact_height(58.0)
+            .exact_height(62.0)
             .frame(
                 egui::Frame::none()
                     .fill(pal.bg_sidebar)
                     .inner_margin(Margin {
-                        left: 16.0,
-                        right: 10.0,
-                        top: 9.0,
-                        bottom: 9.0,
-                    })
-                    .stroke(Stroke::new(1.0_f32, pal.border_subtle)),
+                        left: 18.0,
+                        right: 12.0,
+                        top: 10.0,
+                        bottom: 10.0,
+                    }),
             )
             .show(ctx, |ui| self.titlebar(ui, pal));
 
@@ -2191,12 +2190,11 @@ impl eframe::App for App {
                 egui::Frame::none()
                     .fill(pal.bg_footer)
                     .inner_margin(Margin {
-                        left: 14.0,
-                        right: 12.0,
+                        left: 16.0,
+                        right: 14.0,
                         top: 0.0,
                         bottom: 0.0,
-                    })
-                    .stroke(Stroke::new(1.0_f32, pal.border_subtle)),
+                    }),
             )
             .show(ctx, |ui| self.footer(ui, pal));
 
@@ -2207,37 +2205,49 @@ impl eframe::App for App {
                 egui::Frame::none()
                     .fill(pal.bg_sidebar)
                     .inner_margin(Margin {
-                        left: 8.0,
-                        right: 8.0,
+                        left: 10.0,
+                        right: 10.0,
                         top: 0.0,
-                        bottom: 0.0,
-                    })
-                    .stroke(Stroke::new(1.0_f32, pal.border_subtle)),
+                        bottom: 10.0,
+                    }),
             )
             .show(ctx, |ui| self.sidebar(ui, pal));
 
+        let tab_alpha = ease_out(self.tab_anim);
+        let tab_slide = (1.0 - tab_alpha) * 12.0;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(pal.bg_primary)
-                    .inner_margin(Margin::same(16.0)),
+                    .inner_margin(Margin::same(18.0)),
             )
             .show(ctx, |ui| {
-                ScrollArea::vertical()
+                let mut scroll = ScrollArea::vertical()
                     .id_salt("main_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.tab {
-                        Tab::Overview => self.view_overview(ui, pal),
-                        Tab::Equalizer => self.view_equalizer(ui, pal),
-                        Tab::History => self.view_history(ui, pal),
-                        Tab::Settings => self.view_settings(ui, pal),
+                    .auto_shrink([false, false]);
+                if self.tab_anim < 0.35 {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                scroll.show(ui, |ui| {
+                    ui.add_space(tab_slide);
+                    ui.scope(|ui| {
+                        ui.set_opacity(tab_alpha);
+                        match self.tab {
+                            Tab::Overview => self.view_overview(ui, pal),
+                            Tab::Equalizer => self.view_equalizer(ui, pal),
+                            Tab::History => self.view_history(ui, pal),
+                            Tab::Settings => self.view_settings(ui, pal),
+                        }
                     });
+                });
             });
 
-        let repaint = if self.tab == Tab::Overview {
+        let repaint = if self.tab_anim < 1.0 {
+            Duration::from_millis(16)
+        } else if self.tab == Tab::Overview {
             Duration::from_millis(33)
         } else {
-            Duration::from_millis(150)
+            Duration::from_millis(120)
         };
         ctx.request_repaint_after(repaint);
     }
@@ -2391,30 +2401,36 @@ fn apply_style(ctx: &egui::Context, pal: &Palette) {
     visuals.faint_bg_color = pal.bg_card_inner;
     visuals.override_text_color = Some(pal.text_primary);
     visuals.widgets.noninteractive.bg_fill = pal.bg_card;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border_subtle);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+    visuals.widgets.noninteractive.rounding = Rounding::same(10.0_f32);
     visuals.widgets.inactive.bg_fill = pal.bg_btn_secondary;
     visuals.widgets.inactive.weak_bg_fill = pal.bg_btn_secondary;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border_control);
+    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+    visuals.widgets.inactive.rounding = Rounding::same(10.0_f32);
     visuals.widgets.hovered.bg_fill = pal.bg_btn_hover;
     visuals.widgets.hovered.weak_bg_fill = pal.bg_btn_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::NONE;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+    visuals.widgets.hovered.rounding = Rounding::same(10.0_f32);
     visuals.widgets.active.bg_fill = pal.accent;
     visuals.widgets.active.weak_bg_fill = pal.accent;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+    visuals.widgets.active.bg_stroke = Stroke::NONE;
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.primary_btn_text);
+    visuals.widgets.active.rounding = Rounding::same(10.0_f32);
     visuals.widgets.open.bg_fill = pal.bg_card;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, pal.border_control);
+    visuals.widgets.open.rounding = Rounding::same(10.0_f32);
     visuals.selection.bg_fill = pal.accent;
     visuals.selection.stroke = Stroke::new(1.0_f32, pal.primary_btn_text);
-    visuals.window_rounding = Rounding::same(12.0_f32);
-    visuals.menu_rounding = Rounding::same(10.0_f32);
+    visuals.window_rounding = Rounding::same(16.0_f32);
+    visuals.menu_rounding = Rounding::same(12.0_f32);
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(10.0, 6.0);
     style.spacing.interact_size.y = 30.0;
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
     style.text_styles.insert(
         egui::TextStyle::Body,
         FontId::proportional(13.0),
@@ -2434,23 +2450,22 @@ fn card(ui: &mut egui::Ui, pal: &Palette, title: &str, add: impl FnOnce(&mut egu
     let outer_w = ui.available_width();
     egui::Frame::none()
         .fill(pal.bg_card)
-        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-        .rounding(Rounding::same(14.0_f32))
+        .rounding(Rounding::same(18.0_f32))
         .inner_margin(Margin {
-            left: 16.0,
-            right: 16.0,
-            top: 14.0,
-            bottom: 16.0,
+            left: 18.0,
+            right: 18.0,
+            top: 16.0,
+            bottom: 18.0,
         })
         .show(ui, |ui| {
-            ui.set_width((outer_w - 32.0).max(0.0));
+            ui.set_width((outer_w - 36.0).max(0.0));
             ui.label(
                 RichText::new(title)
-                    .size(10.5)
+                    .size(10.0)
                     .strong()
                     .color(pal.text_muted),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             add(ui);
         });
 }
@@ -2459,14 +2474,13 @@ fn stat_card(ui: &mut egui::Ui, pal: &Palette, title: &str, value: &str, color: 
     let outer_w = ui.available_width();
     egui::Frame::none()
         .fill(pal.bg_card)
-        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-        .rounding(Rounding::same(14.0_f32))
-        .inner_margin(Margin::same(14.0))
+        .rounding(Rounding::same(16.0_f32))
+        .inner_margin(Margin::same(16.0))
         .show(ui, |ui| {
-            ui.set_width((outer_w - 28.0).max(0.0));
+            ui.set_width((outer_w - 32.0).max(0.0));
             ui.label(RichText::new(title).size(9.5).color(pal.text_muted));
             ui.add_space(4.0);
-            ui.label(RichText::new(value).size(18.0).strong().color(color));
+            ui.label(RichText::new(value).size(19.0).strong().color(color));
         });
 }
 
@@ -2489,45 +2503,96 @@ fn info_row(ui: &mut egui::Ui, pal: &Palette, label: &str, value: &str) {
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnStyle {
+    Primary,
+    Secondary,
+}
+
+fn anim_button_sized(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    text: &str,
+    style: BtnStyle,
+    enabled: bool,
+    font_size: f32,
+    height: f32,
+    pad_x: f32,
+) -> egui::Response {
+    let font = FontId::proportional(font_size);
+    let text_color = match style {
+        BtnStyle::Primary => {
+            if enabled { pal.primary_btn_text } else { pal.text_muted }
+        }
+        BtnStyle::Secondary => {
+            if enabled { pal.text_primary } else { pal.text_muted }
+        }
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), text_color);
+    let size = Vec2::new(galley.size().x + pad_x * 2.0, height);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hover_t = if enabled {
+        ui.ctx()
+            .animate_bool_with_time(ui.id().with(("btn_hover", text)), resp.hovered(), 0.12)
+    } else {
+        0.0
+    };
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let (base, hover_col) = match style {
+        BtnStyle::Primary => (
+            if enabled { pal.accent } else { pal.bg_btn_secondary },
+            mix_color(pal.accent, Color32::WHITE, 0.12),
+        ),
+        BtnStyle::Secondary => (pal.bg_btn_secondary, pal.bg_btn_hover),
+    };
+    let mut fill = mix_color(base, hover_col, hover_t);
+    if enabled && resp.is_pointer_button_down_on() {
+        fill = mix_color(fill, Color32::BLACK, 0.08);
+    }
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(11.0_f32), fill);
+    p.text(rect.center(), Align2::CENTER_CENTER, text, font, text_color);
+    resp
+}
+
 fn accent_btn(ui: &mut egui::Ui, pal: &Palette, text: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(text)
-            .size(12.5)
-            .strong()
-            .color(if enabled { pal.primary_btn_text } else { pal.text_muted }),
-    )
-    .fill(if enabled { pal.accent } else { pal.bg_btn_secondary })
-    .stroke(Stroke::NONE)
-    .rounding(Rounding::same(10.0_f32))
-    .min_size(Vec2::new(0.0, 32.0));
-    ui.add_enabled(enabled, btn)
+    anim_button_sized(ui, pal, text, BtnStyle::Primary, enabled, 12.5, 32.0, 14.0)
 }
 
 fn secondary_btn(ui: &mut egui::Ui, pal: &Palette, text: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(text)
-            .size(12.5)
-            .color(if enabled { pal.text_primary } else { pal.text_muted }),
-    )
-    .fill(pal.bg_btn_secondary)
-    .stroke(Stroke::new(1.0_f32, pal.border_control))
-    .rounding(Rounding::same(10.0_f32))
-    .min_size(Vec2::new(0.0, 32.0));
-    ui.add_enabled(enabled, btn)
+    anim_button_sized(ui, pal, text, BtnStyle::Secondary, enabled, 12.5, 32.0, 14.0)
 }
 
 fn small_btn(ui: &mut egui::Ui, pal: &Palette, text: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(text)
-            .size(15.0)
-            .strong()
-            .color(if enabled { pal.text_primary } else { pal.text_muted }),
-    )
-    .fill(pal.bg_btn_secondary)
-    .stroke(Stroke::new(1.0_f32, pal.border_control))
-    .rounding(Rounding::same(9.0_f32))
-    .min_size(Vec2::new(30.0, 30.0));
-    ui.add_enabled(enabled, btn)
+    let font = FontId::proportional(15.0);
+    let size = Vec2::new(30.0, 30.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hover_t = if enabled {
+        ui.ctx()
+            .animate_bool_with_time(ui.id().with(("small_hover", text)), resp.hovered(), 0.12)
+    } else {
+        0.0
+    };
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    let fill = mix_color(pal.bg_btn_secondary, pal.bg_btn_hover, hover_t);
+    p.rect_filled(rect, Rounding::same(10.0_f32), fill);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        font,
+        if enabled { pal.text_primary } else { pal.text_muted },
+    );
+    resp
 }
 
 fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -2537,12 +2602,7 @@ fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     let size = Vec2::new(galley.size().x + 18.0, 22.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, Rounding::same(11.0_f32), Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26));
-    p.rect_stroke(
-        rect,
-        Rounding::same(11.0_f32),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150)),
-    );
+    p.rect_filled(rect, Rounding::same(11.0_f32), fade(color, 0.14));
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -2563,17 +2623,25 @@ fn pill(ui: &mut egui::Ui, pal: &Palette, text: &str, selected: bool, enabled: b
         size,
         if enabled { Sense::click() } else { Sense::hover() },
     );
-    let hovered = resp.hovered() && enabled;
-    let p = ui.painter();
-    let (bg, border, text_color) = if selected {
-        (pal.accent, pal.accent, pal.primary_btn_text)
-    } else if hovered {
-        (pal.bg_btn_hover, pal.accent, pal.text_primary)
+    let hover_t = if enabled {
+        ui.ctx()
+            .animate_bool_with_time(ui.id().with(("pill_hover", text)), resp.hovered(), 0.12)
     } else {
-        (pal.bg_btn_secondary, pal.border_control, if enabled { pal.text_secondary } else { pal.text_muted })
+        0.0
     };
+    let sel_t = ui
+        .ctx()
+        .animate_bool_with_time(ui.id().with(("pill_sel", text)), selected, 0.18);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let idle = mix_color(pal.bg_btn_secondary, pal.bg_btn_hover, hover_t);
+    let bg = mix_color(idle, pal.accent, sel_t);
+    let base_text = if enabled { pal.text_secondary } else { pal.text_muted };
+    let hover_text = mix_color(base_text, pal.text_primary, hover_t);
+    let text_color = mix_color(hover_text, pal.primary_btn_text, sel_t);
+    let p = ui.painter();
     p.rect_filled(rect, Rounding::same(15.0_f32), bg);
-    p.rect_stroke(rect, Rounding::same(15.0_f32), Stroke::new(1.0_f32, border));
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -2641,10 +2709,22 @@ fn setting_row(
         *value = !*value;
         clicked = true;
     }
+    let anim = if enabled {
+        ui.ctx().animate_bool_with_time(ui.id().with(("switch_anim", title)), *value, 0.16)
+    } else {
+        if *value { 1.0 } else { 0.0 }
+    };
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let p = ui.painter();
-    let track = if *value { pal.accent } else { pal.bg_track };
+    let track = if enabled {
+        mix_color(pal.bg_track, pal.accent, anim)
+    } else {
+        pal.bg_track
+    };
     p.rect_filled(sw_rect, Rounding::same(12.0_f32), track);
-    let kx = if *value { sw_rect.right() - 12.0 } else { sw_rect.left() + 12.0 };
+    let kx = sw_rect.left() + 12.0 + (sw_rect.width() - 24.0) * anim;
     p.circle_filled(
         Pos2::new(kx, sw_rect.center().y),
         8.5,
@@ -2657,20 +2737,23 @@ fn nav_item(ui: &mut egui::Ui, pal: &Palette, active: bool, label: &str, icon: N
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click());
     let p = ui.painter();
-    let hovered = resp.hovered();
-    if active {
-        p.rect_filled(rect, Rounding::same(11.0_f32), pal.nav_active_bg);
-    } else if hovered {
-        p.rect_filled(rect, Rounding::same(11.0_f32), pal.bg_nav_hover);
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(ui.id().with(("nav_hover", label)), resp.hovered(), 0.14);
+    let active_t = ui
+        .ctx()
+        .animate_bool_with_time(ui.id().with(("nav_active", label)), active, 0.18);
+    if active_t > 0.001 {
+        p.rect_filled(rect, Rounding::same(12.0_f32), fade(pal.nav_active_bg, active_t));
     }
-    if active {
-        let bar = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top() + 9.0),
-            Vec2::new(3.0, rect.height() - 18.0),
+    if hover_t > 0.001 && active_t < 0.999 {
+        p.rect_filled(
+            rect,
+            Rounding::same(12.0_f32),
+            fade(pal.bg_nav_hover, hover_t * (1.0 - active_t)),
         );
-        p.rect_filled(bar, Rounding::same(2.0_f32), pal.accent);
     }
-    let icon_color = if active { pal.accent } else { pal.text_secondary };
+    let icon_color = mix_color(pal.text_secondary, pal.accent, active_t);
     let c = Pos2::new(rect.left() + 26.0, rect.center().y);
     match icon {
         NavIcon::Home => {
@@ -2705,10 +2788,10 @@ fn nav_item(ui: &mut egui::Ui, pal: &Palette, active: bool, label: &str, icon: N
         Pos2::new(rect.left() + 48.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(13.5),
-        if active { pal.text_primary } else { pal.text_secondary },
+        FontId::proportional(13.0),
+        mix_color(pal.text_secondary, pal.text_primary, active_t),
     );
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn theme_card(
@@ -2722,14 +2805,28 @@ fn theme_card(
     selected: bool,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 86.0), Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(ui.id().with(("theme_hover", title)), resp.hovered(), 0.12);
+    let sel_t = ui
+        .ctx()
+        .animate_bool_with_time(ui.id().with(("theme_sel", title)), selected, 0.18);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let p = ui.painter();
-    let border = if selected { accent } else if resp.hovered() { pal.accent } else { pal.border_control };
-    p.rect_filled(rect, Rounding::same(12.0_f32), pal.bg_card_inner);
-    p.rect_stroke(rect, Rounding::same(12.0_f32), Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, border));
+    let fill = mix_color(pal.bg_card_inner, pal.bg_btn_hover, hover_t * 0.6);
+    let border = mix_color(pal.border_control, accent, sel_t.max(hover_t * 0.5));
+    p.rect_filled(rect, Rounding::same(14.0_f32), fill);
+    p.rect_stroke(
+        rect,
+        Rounding::same(14.0_f32),
+        Stroke::new(1.0_f32 + sel_t, border),
+    );
     // preview swatch
     let sw = Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.top() + 14.0), Vec2::new(40.0, 40.0));
-    p.rect_filled(sw, Rounding::same(9.0_f32), bg);
-    p.rect_stroke(sw, Rounding::same(9.0_f32), Stroke::new(1.0_f32, pal.border_control));
+    p.rect_filled(sw, Rounding::same(10.0_f32), bg);
+    p.rect_stroke(sw, Rounding::same(10.0_f32), Stroke::new(1.0_f32, fade(pal.border_control, 0.8)));
     p.circle_filled(sw.center(), 7.0, accent);
     p.text(
         Pos2::new(sw.right() + 12.0, rect.top() + 28.0),
@@ -2745,8 +2842,12 @@ fn theme_card(
         FontId::proportional(10.5),
         pal.text_muted,
     );
-    if selected {
-        p.circle_filled(Pos2::new(rect.right() - 16.0, rect.top() + 16.0), 5.0, accent);
+    if sel_t > 0.01 {
+        p.circle_filled(
+            Pos2::new(rect.right() - 16.0, rect.top() + 16.0),
+            5.0 * sel_t,
+            fade(accent, sel_t),
+        );
     }
     resp.clicked()
 }
@@ -2766,19 +2867,25 @@ enum WinBtn {
 
 fn win_btn(ui: &mut egui::Ui, kind: WinBtn, pal: Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 30.0), Sense::click());
+    let hover_t = ui.ctx().animate_bool_with_time(
+        ui.id().with(("winbtn", matches!(kind, WinBtn::Close), matches!(kind, WinBtn::Maximize))),
+        resp.hovered(),
+        0.10,
+    );
     let p = ui.painter();
-    if resp.hovered() {
+    if hover_t > 0.001 {
         let bg = match kind {
             WinBtn::Close => pal.danger,
-            _ => pal.bg_btn_secondary,
+            _ => pal.bg_btn_hover,
         };
-        p.rect_filled(rect, Rounding::same(8.0_f32), bg);
+        p.rect_filled(rect, Rounding::same(9.0_f32), fade(bg, hover_t));
     }
-    let color = if matches!(kind, WinBtn::Close) && resp.hovered() {
+    let target = if matches!(kind, WinBtn::Close) {
         Color32::WHITE
     } else {
-        pal.text_secondary
+        pal.text_primary
     };
+    let color = mix_color(pal.text_secondary, target, hover_t);
     let c = rect.center();
     match kind {
         WinBtn::Minimize => {
@@ -2820,11 +2927,21 @@ fn battery_ring(
     let p = ui.painter_at(rect);
     let c = rect.center();
     let r = size * 0.5 - 16.0;
+    let time = ui.input(|i| i.time) as f32;
+    let shown_pct = if has_bat {
+        ui.ctx().animate_value_with_time(
+            ui.id().with("ring_pct"),
+            pct.clamp(0, 100) as f32,
+            0.55,
+        )
+    } else {
+        0.0
+    };
     p.circle_stroke(c, r, Stroke::new(13.0_f32, pal.bg_track));
     p.circle_filled(c, r - 10.0, pal.bg_ring_inner);
 
-    if has_bat && pct > 0 {
-        let frac = (pct.clamp(1, 100) as f32) / 100.0;
+    if has_bat && shown_pct > 0.5 {
+        let frac = shown_pct.clamp(1.0, 100.0) / 100.0;
         let sweep = frac * std::f32::consts::TAU * 0.998;
         let n = ((frac * 100.0) as usize).max(2) * 2;
         let pts: Vec<Pos2> = (0..=n)
@@ -2833,13 +2950,22 @@ fn battery_ring(
                 c + Vec2::new(a.cos(), a.sin()) * r
             })
             .collect();
-        let glow = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38);
+        let glow_alpha = if charging {
+            32.0 + 24.0 * (0.5 + 0.5 * (time * 3.2).sin())
+        } else {
+            30.0
+        };
+        let glow = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), glow_alpha as u8);
         p.add(Shape::line(pts.clone(), Stroke::new(19.0_f32, glow)));
-        p.add(Shape::line(pts, Stroke::new(13.0_f32, color)));
+        p.add(Shape::line(pts.clone(), Stroke::new(13.0_f32, color)));
+        p.circle_filled(pts[0], 6.5, color);
+        if let Some(last) = pts.last() {
+            p.circle_filled(*last, 6.5, color);
+        }
     }
 
     let pct_text = if has_bat {
-        format!("%{}", pct.clamp(0, 100))
+        format!("%{}", shown_pct.round() as i32)
     } else {
         "--%".to_string()
     };

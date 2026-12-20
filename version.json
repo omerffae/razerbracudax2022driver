@@ -1,4 +1,4 @@
 {
-  "version": "1.2.1",
-  "notes": "Tepsi ve global kısayol düzeltmeleri: uygulama tepsiye gizliyken de kısayollar çalışır ve tepsi ikonuna tıklayınca pencere geri gelir. Kullanılmayan kodlar temizlendi."
+  "version": "1.2.2",
+  "notes": "Daha sade ve modern arayüz, yumuşak geçiş animasyonları ve Ayarlar ekranındaki kart çakışması düzeltmesi."
 }
