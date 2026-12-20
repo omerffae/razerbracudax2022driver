@@ -182,10 +182,6 @@ impl FrameAssembler {
         Self { buf: Vec::with_capacity(128) }
     }
 
-    pub fn clear(&mut self) {
-        self.buf.clear();
-    }
-
     pub fn feed(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
         self.buf.extend_from_slice(data);
         let mut frames = Vec::new();

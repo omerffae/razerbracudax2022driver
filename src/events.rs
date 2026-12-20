@@ -41,7 +41,6 @@ pub enum AppEvent {
     TrayToggleOutputMute,
     TrayToggleMicMute,
     TrayEqPreset(u8),
-    DeviceChanged,
     UpdateCheck(UpdateResult),
     UpdateProgress(i32, String),
     UpdateDone(Result<String, String>),

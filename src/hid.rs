@@ -11,19 +11,16 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 const ERROR_IO_PENDING: u32 = 997;
-const WAIT_TIMEOUT: u32 = 0x102;
 
 #[derive(Clone, Debug)]
 pub struct HidDeviceInfo {
     pub device_path: String,
     pub vendor_id: u16,
     pub product_id: u16,
-    pub version_number: u16,
     pub usage_page: u16,
     pub usage: u16,
     pub input_report_len: usize,
     pub output_report_len: usize,
-    pub feature_report_len: usize,
     pub product_name: String,
 }
 
@@ -149,7 +146,6 @@ pub fn enumerate(filter_vid: Option<u16>, filter_pids: Option<&[u16]>) -> Vec<Hi
             let mut usage: u16 = 0;
             let mut in_len = 0usize;
             let mut out_len = 0usize;
-            let mut feat_len = 0usize;
             let mut preparsed: isize = 0;
             if HidD_GetPreparsedData(handle, &mut preparsed) != 0 {
                 let mut caps: HIDP_CAPS = zeroed();
@@ -158,7 +154,6 @@ pub fn enumerate(filter_vid: Option<u16>, filter_pids: Option<&[u16]>) -> Vec<Hi
                     usage = caps.Usage;
                     in_len = caps.InputReportByteLength as usize;
                     out_len = caps.OutputReportByteLength as usize;
-                    feat_len = caps.FeatureReportByteLength as usize;
                 }
                 HidD_FreePreparsedData(preparsed);
             }
@@ -181,12 +176,10 @@ pub fn enumerate(filter_vid: Option<u16>, filter_pids: Option<&[u16]>) -> Vec<Hi
                 device_path: path,
                 vendor_id: attr.VendorID,
                 product_id: attr.ProductID,
-                version_number: attr.VersionNumber,
                 usage_page,
                 usage,
                 input_report_len: in_len,
                 output_report_len: out_len,
-                feature_report_len: feat_len,
                 product_name,
             });
         }

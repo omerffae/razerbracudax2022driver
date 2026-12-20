@@ -47,14 +47,10 @@ struct Palette {
     bg_nav_hover: Color32,
     bg_track: Color32,
     bg_ring_inner: Color32,
-    bg_badge: Color32,
-    bg_chip: Color32,
     border_subtle: Color32,
     border_control: Color32,
     border_inner: Color32,
     accent: Color32,
-    accent_hover: Color32,
-    accent_soft: Color32,
     nav_active_bg: Color32,
     primary_btn_text: Color32,
     slider_thumb_fill: Color32,
@@ -72,10 +68,6 @@ fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb(((hex >> 16) & 0xFF) as u8, ((hex >> 8) & 0xFF) as u8, (hex & 0xFF) as u8)
 }
 
-fn rgba(hex: u32, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(((hex >> 16) & 0xFF) as u8, ((hex >> 8) & 0xFF) as u8, (hex & 0xFF) as u8, a)
-}
-
 impl Palette {
     fn razer() -> Self {
         Self {
@@ -91,14 +83,10 @@ impl Palette {
             bg_nav_hover: rgb(0x171E29),
             bg_track: rgb(0x202936),
             bg_ring_inner: rgb(0x0E131A),
-            bg_badge: rgb(0x151C26),
-            bg_chip: rgb(0x1B2532),
             border_subtle: rgb(0x1F2835),
             border_control: rgb(0x2A3546),
             border_inner: rgb(0x1C2430),
             accent: rgb(0x44D62C),
-            accent_hover: rgb(0x5BE544),
-            accent_soft: rgb(0x1E44D62C),
             nav_active_bg: rgb(0x1A44D62C),
             primary_btn_text: rgb(0x061104),
             slider_thumb_fill: rgb(0xF8FAFC),
@@ -127,14 +115,10 @@ impl Palette {
             bg_nav_hover: rgb(0xFADCE9),
             bg_track: rgb(0xF6D2E2),
             bg_ring_inner: rgb(0xFFF9FC),
-            bg_badge: rgb(0xFFFFFF),
-            bg_chip: rgb(0xFBD7E7),
             border_subtle: rgb(0xF4C8DA),
             border_control: rgb(0xEFAAC8),
             border_inner: rgb(0xF6D3E2),
             accent: rgb(0xEC4899),
-            accent_hover: rgb(0xF472B6),
-            accent_soft: rgb(0x24EC4899),
             nav_active_bg: rgb(0x22EC4899),
             primary_btn_text: rgb(0xFFFFFF),
             slider_thumb_fill: rgb(0xFFFFFF),
@@ -159,7 +143,6 @@ impl Palette {
 }
 
 struct App {
-    start_minimized: bool,
     events: Receiver<AppEvent>,
     event_tx: Sender<AppEvent>,
     headset_tx: Sender<HeadsetCmd>,
@@ -208,7 +191,6 @@ struct App {
     threshold_idx: usize,
     poll_idx: usize,
     write_busy_until: Option<Instant>,
-    update_check_sent: bool,
 }
 
 fn fetch_endpoints(tx: &Sender<AudioCmd>, is_capture: bool) -> Vec<AudioEndpointItem> {
@@ -238,18 +220,42 @@ fn fetch_audio_snapshot(tx: &Sender<AudioCmd>) -> AudioDeviceSnapshot {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, ch: UiChannels) -> Self {
+        let UiChannels {
+            start_minimized,
+            events,
+            event_tx,
+            headset_tx,
+            audio_tx,
+        } = ch;
         let mut settings = storage::load_settings();
         settings.start_with_windows = startup::is_auto_start_enabled();
         let profiles = storage::load_eq_profiles();
         let history = storage::load_battery_history();
 
-        let _ = ch.audio_tx.send(AudioCmd::SetPreferred {
+        let _ = audio_tx.send(AudioCmd::SetPreferred {
             out_id: settings.preferred_output_device_id.clone(),
             in_id: settings.preferred_input_device_id.clone(),
         });
-        let endpoints_out = fetch_endpoints(&ch.audio_tx, false);
-        let endpoints_in = fetch_endpoints(&ch.audio_tx, true);
-        let audio = fetch_audio_snapshot(&ch.audio_tx);
+        let endpoints_out = fetch_endpoints(&audio_tx, false);
+        let endpoints_in = fetch_endpoints(&audio_tx, true);
+        let audio = fetch_audio_snapshot(&audio_tx);
+
+        // Forward worker events into the UI loop and wake egui even when the window is hidden.
+        let (fwd_tx, fwd_rx) = channel();
+        {
+            let ctx = cc.egui_ctx.clone();
+            std::thread::Builder::new()
+                .name("ui-event-wake".into())
+                .spawn(move || {
+                    while let Ok(ev) = events.recv() {
+                        if fwd_tx.send(ev).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                })
+                .ok();
+        }
 
         let thresholds = [10i32, 15, 20, 25, 30];
         let threshold_idx = thresholds
@@ -275,24 +281,19 @@ impl App {
         let theme = Palette::for_name(&settings.theme_name);
         apply_style(&cc.egui_ctx, &theme);
 
-        let tx = ch.event_tx.clone();
+        let tx = event_tx.clone();
         std::thread::spawn(move || {
             let res = updater::check_for_updates();
             let _ = tx.send(AppEvent::UpdateCheck(res));
         });
 
-        if ch.start_minimized {
-            cc.egui_ctx
-                .send_viewport_cmd(ViewportCommand::Visible(false));
-        }
         let applied_theme = settings.theme_name.clone();
 
         Self {
-            start_minimized: ch.start_minimized,
-            events: ch.events,
-            event_tx: ch.event_tx,
-            headset_tx: ch.headset_tx,
-            audio_tx: ch.audio_tx,
+            events: fwd_rx,
+            event_tx,
+            headset_tx,
+            audio_tx,
             settings,
             profiles,
             selected_profile: None,
@@ -311,7 +312,7 @@ impl App {
             eq_dirty: false,
             footer: "Hazır.".into(),
             last_sync_text: format!("Son kontrol: {}", Local::now().format("%H:%M:%S")),
-            visible: !ch.start_minimized,
+            visible: !start_minimized,
             allow_close: false,
             tray_hint_shown: false,
             applied_theme,
@@ -329,7 +330,6 @@ impl App {
             threshold_idx,
             poll_idx,
             write_busy_until: None,
-            update_check_sent: false,
         }
     }
 
@@ -382,8 +382,6 @@ impl App {
     }
 
     fn push_tray(&self) {
-        let pal = self.pal();
-        let (status_label, _, _) = self.status_texts();
         let status_label = match self.headset.connection_status {
             ConnectionStatus::Connected => format!("%{} • Bağlı (2.4 GHz)", self.headset.battery_percent.unwrap_or(0)),
             ConnectionStatus::Charging => format!("%{} • Şarj Oluyor", self.headset.battery_percent.unwrap_or(0)),
@@ -403,16 +401,13 @@ impl App {
                 }
             ));
         }
-        let _ = pal;
         tray::update_model(TrayModel {
             battery_percent: if self.online() { self.headset.battery_percent } else { None },
             is_charging: self.headset.is_charging,
             status: self.headset.connection_status,
             low_threshold: self.settings.low_battery_threshold,
             ceren: self.settings.theme_name.eq_ignore_ascii_case("Ceren"),
-            audio_out_available: self.audio.output_available,
             audio_out_muted: self.audio.output_muted,
-            audio_out_volume: self.audio.output_volume_percent,
             eq_preset: self.headset.eq_preset,
             online: self.online(),
             mic_hw_muted: self.hw_muted,
@@ -548,7 +543,7 @@ impl App {
         let tx = self.event_tx.clone();
         let upd = update.clone();
         std::thread::spawn(move || {
-            let mut tx_prog = tx.clone();
+            let tx_prog = tx.clone();
             let mut progress = move |p: i32, s: String| {
                 let _ = tx_prog.send(AppEvent::UpdateProgress(p, s));
             };
@@ -565,14 +560,16 @@ impl App {
 
     fn restore_from_tray(&mut self, ctx: &egui::Context) {
         self.visible = true;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        restore_window();
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.visible = false;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        park_window();
+        ctx.request_repaint();
         if !self.tray_hint_shown {
             self.tray_hint_shown = true;
             tray::notify(
@@ -605,10 +602,6 @@ impl App {
         } else {
             pal.text_muted
         };
-    }
-
-    fn update_theme_cleanup(&mut self, theme_key: &str) {
-        let _ = theme_key;
     }
 
     // ------------------------- event pump -------------------------
@@ -708,10 +701,6 @@ impl App {
                     if self.online() {
                         self.apply_eq_preset(preset);
                     }
-                }
-                AppEvent::DeviceChanged => {
-                    let _ = self.headset_tx.send(HeadsetCmd::DeviceChanged);
-                    let _ = self.audio_tx.send(AudioCmd::Rebind);
                 }
                 AppEvent::UpdateCheck(res) => {
                     let pal = self.pal();
@@ -2176,6 +2165,7 @@ impl eframe::App for App {
         }
 
         if !self.visible {
+            ensure_parked();
             ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
@@ -2253,14 +2243,126 @@ impl eframe::App for App {
     }
 }
 
+// ------------------------- tray hide/restore -------------------------
+
+const MAIN_WINDOW_TITLE: &str = "Razer Barracuda X (2022) Driver";
+static SAVED_WINDOW_POS: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
+fn main_window_hwnd() -> windows_sys::Win32::Foundation::HWND {
+    let title: Vec<u16> = MAIN_WINDOW_TITLE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(std::ptr::null(), title.as_ptr())
+    }
+}
+
+/// Moves the window off-screen and removes it from the taskbar/Alt-Tab while keeping it
+/// drawable, so the UI event loop continues to process tray and hotkey events.
+fn park_window() {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let hwnd = main_window_hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) != 0 && rect.left > -30000 {
+            if let Ok(mut saved) = SAVED_WINDOW_POS.lock() {
+                *saved = Some((rect.left, rect.top));
+            }
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let ex = (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        // Refresh taskbar / Alt-Tab registration while the window is off-screen.
+        ShowWindow(hwnd, SW_HIDE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+fn ensure_parked() {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let hwnd = main_window_hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let tool = ex & WS_EX_TOOLWINDOW as isize != 0;
+        let app = ex & WS_EX_APPWINDOW as isize != 0;
+        let mut rect: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut rect);
+        let offscreen = rect.left <= -30000 && rect.top <= -30000;
+        let shown = IsWindowVisible(hwnd) != 0;
+        if !tool || app || !offscreen || !shown {
+            park_window();
+        }
+    }
+}
+
+fn restore_window() {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let hwnd = main_window_hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let mut rect: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut rect);
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let saved = SAVED_WINDOW_POS.lock().ok().and_then(|g| *g);
+        let (x, y) = saved.unwrap_or_else(|| {
+            let sw = GetSystemMetrics(SM_CXSCREEN);
+            let sh = GetSystemMetrics(SM_CYSCREEN);
+            (((sw - w) / 2).max(0), ((sh - h) / 2).max(0))
+        });
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let ex = (ex & !(WS_EX_TOOLWINDOW as isize)) | WS_EX_APPWINDOW as isize;
+        if IsWindowVisible(hwnd) != 0 {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
+    }
+}
+
 pub fn run(ch: UiChannels) {
+    let start_minimized = ch.start_minimized;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(Vec2::new(1200.0, 780.0))
+        .with_min_inner_size(Vec2::new(1040.0, 680.0))
+        .with_decorations(false)
+        .with_icon(app_icon())
+        .with_title(MAIN_WINDOW_TITLE);
+    if start_minimized {
+        viewport = viewport.with_position(egui::pos2(-32000.0, -32000.0));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size(Vec2::new(1200.0, 780.0))
-            .with_min_inner_size(Vec2::new(1040.0, 680.0))
-            .with_decorations(false)
-            .with_icon(app_icon())
-            .with_title("Razer Barracuda X (2022) Driver"),
+        viewport,
         renderer: eframe::Renderer::Glow,
         vsync: true,
         centered: true,
@@ -3233,7 +3335,7 @@ fn app_icon() -> egui::IconData {
                     col = [68, 214, 44, 255];
                 } else if r < 8.0 {
                     col = [68, 214, 44, 255];
-                } else if (fx.abs() < 5.0 && fy > -11.0 && fy < 11.0) {
+                } else if fx.abs() < 5.0 && fy > -11.0 && fy < 11.0 {
                     col = [68, 214, 44, 255];
                 }
                 let idx = (y * size + x) * 4;

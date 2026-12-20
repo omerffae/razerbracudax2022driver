@@ -22,11 +22,9 @@ const PKEY_FMTID: GUID = GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0)
 pub enum AudioCmd {
     SetOutputVolume(i32),
     StepOutputVolume(i32),
-    SetOutputMute(bool),
     ToggleOutputMute,
     SetInputVolume(i32),
     ToggleInputMute,
-    SetInputMute(bool),
     Rebind,
     SetPreferred { out_id: String, in_id: String },
     ListEndpoints { is_capture: bool, reply: Sender<Vec<AudioEndpointItem>> },
@@ -278,14 +276,6 @@ impl Core {
         }
     }
 
-    fn set_output_mute(&self, mute: bool) {
-        if let Some(out) = &self.output {
-            unsafe {
-                let _ = out.volume.SetMute(mute, &EVENT_CONTEXT_GUID);
-            }
-        }
-    }
-
     fn set_input_volume(&self, percent: i32) {
         let pct = percent.clamp(0, 100);
         if let Some(inp) = &self.input {
@@ -313,13 +303,6 @@ impl Core {
         }
     }
 
-    fn set_input_mute(&self, mute: bool) {
-        if let Some(inp) = &self.input {
-            unsafe {
-                let _ = inp.volume.SetMute(mute, &EVENT_CONTEXT_GUID);
-            }
-        }
-    }
 }
 
 struct MeterState {
@@ -534,7 +517,6 @@ fn run_worker(event_tx: Sender<AppEvent>, cmd_rx: Receiver<AudioCmd>) {
                         core.set_output_volume(snap.output_volume_percent + delta, delta > 0);
                     }
                 }
-                AudioCmd::SetOutputMute(m) => core.set_output_mute(m),
                 AudioCmd::ToggleOutputMute => {
                     core.toggle_output_mute();
                 }
@@ -542,7 +524,6 @@ fn run_worker(event_tx: Sender<AppEvent>, cmd_rx: Receiver<AudioCmd>) {
                 AudioCmd::ToggleInputMute => {
                     core.toggle_input_mute();
                 }
-                AudioCmd::SetInputMute(m) => core.set_input_mute(m),
                 AudioCmd::Rebind => pending_rebind = true,
                 AudioCmd::SetPreferred { out_id, in_id } => {
                     core.preferred_output_id = out_id;

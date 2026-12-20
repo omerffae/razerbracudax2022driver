@@ -39,9 +39,7 @@ pub struct TrayModel {
     pub status: ConnectionStatus,
     pub low_threshold: i32,
     pub ceren: bool,
-    pub audio_out_available: bool,
     pub audio_out_muted: bool,
-    pub audio_out_volume: i32,
     pub eq_preset: u8,
     pub online: bool,
     pub mic_hw_muted: bool,
@@ -60,9 +58,7 @@ impl Default for TrayModel {
             status: ConnectionStatus::DongleNotFound,
             low_threshold: 20,
             ceren: false,
-            audio_out_available: false,
             audio_out_muted: false,
-            audio_out_volume: 0,
             eq_preset: EQ_FLAT,
             online: false,
             mic_hw_muted: false,
@@ -155,7 +151,7 @@ unsafe fn show_context_menu(hwnd: HWND, model: &TrayModel) {
     if menu.is_null() {
         return;
     }
-    let mut add = |flags: u32, id: usize, text: &str| {
+    let add = |flags: u32, id: usize, text: &str| {
         let w = wide(text);
         AppendMenuW(menu, flags, id, w.as_ptr());
     };

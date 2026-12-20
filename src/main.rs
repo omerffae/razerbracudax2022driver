@@ -17,7 +17,6 @@ mod updater;
 use std::io::Write;
 
 use events::AppEvent;
-use model::{ConnectionStatus, HeadsetState};
 
 fn attach_console() {
     unsafe {
@@ -237,6 +236,4 @@ fn main() {
 
     let _ = headset_tx.send(headset::HeadsetCmd::Shutdown);
     let _ = audio_tx.send(audio::AudioCmd::Shutdown);
-    let _ = ConnectionStatus::Connected;
-    let _: HeadsetState = HeadsetState::default();
 }

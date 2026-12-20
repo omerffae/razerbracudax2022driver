@@ -9,7 +9,7 @@ use crate::hid::HidSession;
 use crate::model::{ConnectionStatus, HeadsetState, EQ_CUSTOM};
 use crate::protocol::{
     self, BatteryQuickReading, CMD_BATTERY, CMD_CABLE, CMD_CUSTOM_EQ, CMD_DO_NOT_DISTURB,
-    CMD_EQ_PRESET, CMD_GAMING_MODE, CMD_LINK_EVENT, CMD_STANDBY, VALID_STANDBY_MINUTES,
+    CMD_EQ_PRESET, CMD_LINK_EVENT, CMD_STANDBY, VALID_STANDBY_MINUTES,
 };
 
 pub enum HeadsetCmd {
@@ -17,10 +17,8 @@ pub enum HeadsetCmd {
     ApplyEqPreset(u8),
     ApplyCustomEq([i32; 10], bool),
     ApplyStandby(i32),
-    ApplyGaming(bool),
     ApplyDnd(bool),
     SetPollInterval(u32),
-    DeviceChanged,
     Shutdown,
 }
 
@@ -37,12 +35,6 @@ struct FullUpdate {
     standby_minutes: i32,
     gaming_mode: bool,
     do_not_disturb: bool,
-}
-
-fn send_state(shared: &Mutex<Shared>, tx: &Sender<AppEvent>) {
-    if let Ok(s) = shared.lock() {
-        let _ = tx.send(AppEvent::Headset(s.state.clone()));
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -134,16 +126,13 @@ fn handle_offline(
     explicit_link_down: bool,
 ) {
     let mut history_event: Option<&'static str> = None;
-    let mut last_bat: Option<i32> = None;
-    let mut last_mv: Option<i32> = None;
+    let mut pending_event: Option<(&'static str, i32, Option<i32>)> = None;
     {
         let mut s = match shared.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
         let was_online = s.state.connection_status.is_online();
-        last_bat = s.state.battery_percent;
-        last_mv = s.state.millivolts;
         let now = Utc::now();
 
         if status == ConnectionStatus::DongleNotFound {
@@ -195,17 +184,21 @@ fn handle_offline(
             });
         }
 
+        if let (Some(ev), Some(bat)) = (history_event, s.state.battery_percent) {
+            pending_event = Some((ev, bat, s.state.millivolts));
+        }
+
         let snap = s.state.clone();
         drop(s);
         let _ = tx.send(AppEvent::Headset(snap));
     }
 
-    if let (Some(ev), Some(bat)) = (history_event, last_bat) {
+    if let Some((ev, bat, mv)) = pending_event {
         let _ = tx.send(AppEvent::BatteryEvent {
             percent: bat,
             is_charging: false,
             event_type: ev.to_string(),
-            millivolts: last_mv,
+            millivolts: mv,
         });
     }
 }
@@ -370,20 +363,6 @@ fn handle_command(
                 "Otomatik kapanma süresi kulaklığa yazılamadı.",
             );
         }
-        HeadsetCmd::ApplyGaming(enabled) => {
-            write_changes(
-                shared,
-                tx,
-                &[(CMD_GAMING_MODE, vec![if enabled { 1 } else { 0 }])],
-                |st| st.gaming_mode = enabled,
-                if enabled {
-                    "Düşük Gecikme (Oyun Modu) açıldı."
-                } else {
-                    "Düşük Gecikme (Oyun Modu) kapatıldı."
-                },
-                "Oyun modu ayarı kulaklığa yazılamadı.",
-            );
-        }
         HeadsetCmd::ApplyDnd(enabled) => {
             write_changes(
                 shared,
@@ -400,13 +379,6 @@ fn handle_command(
         }
         HeadsetCmd::SetPollInterval(sec) => {
             *poll_interval = sec.clamp(5, 300);
-        }
-        HeadsetCmd::DeviceChanged => {
-            if let Ok(mut s) = shared.lock() {
-                s.has_loaded_settings = false;
-            }
-            std::thread::sleep(Duration::from_millis(900));
-            poll_once(shared, tx, true);
         }
         HeadsetCmd::Shutdown => return true,
     }
